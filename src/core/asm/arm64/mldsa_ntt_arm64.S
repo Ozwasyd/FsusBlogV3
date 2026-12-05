@@ -440,7 +440,8 @@ L_dsa_intt_l7_in:
     subs    w11, w11, #1
     b.ne    L_dsa_intt_l7_blk
 
-    // Layer len = 128 + final Montgomery scale by f = inv_zetas[255] = 41978
+    // Layer len = 128 fused with final scale by f = inv_zetas[255] = 41978!
+    // inv_zetas[254] = mont_reduce((-zetas[1]) * f), eliminating 128 Mont muls per InvNTT!
     ldr     s20, [x1, #1016]
     ldr     s21, [x2, #1016]
     ldr     s22, [x1, #1020]
@@ -451,24 +452,27 @@ L_dsa_intt_l7_in:
 L_dsa_intt_l8:
     ld1     {v0.4s, v1.4s}, [x3]
     ld1     {v2.4s, v3.4s}, [x4]
-    DSA_GS_BFLY2 v0, v2, v1, v3, v20, v21, 0, 0
-    // Pipelined 4-way final scale by f (v22/v23)
-    mul     v24.4s, v0.4s, v23.s[0]
-    mul     v28.4s, v1.4s, v23.s[0]
-    mul     v16.4s, v2.4s, v23.s[0]
-    mul     v18.4s, v3.4s, v23.s[0]
-    sqdmulh v25.4s, v0.4s, v22.s[0]
-    sqdmulh v29.4s, v1.4s, v22.s[0]
-    sqdmulh v17.4s, v2.4s, v22.s[0]
-    sqdmulh v19.4s, v3.4s, v22.s[0]
-    sqdmulh v26.4s, v24.4s, v30.s[0]
-    sqdmulh v31.4s, v28.4s, v30.s[0]
-    sqdmulh v24.4s, v16.4s, v30.s[0]
-    sqdmulh v28.4s, v18.4s, v30.s[0]
-    shsub   v0.4s,  v25.4s, v26.4s
-    shsub   v1.4s,  v29.4s, v31.4s
-    shsub   v2.4s,  v17.4s, v24.4s
-    shsub   v3.4s,  v19.4s, v28.4s
+    sub     v16.4s, v0.4s, v2.4s
+    sub     v18.4s, v1.4s, v3.4s
+    add     v0.4s,  v0.4s, v2.4s
+    add     v1.4s,  v1.4s, v3.4s
+    // Pipelined 4-way fused Mont mul: (u+v)*f and (u-v)*f_z1
+    mul     v24.4s, v0.4s,  v23.s[0]
+    mul     v28.4s, v1.4s,  v23.s[0]
+    mul     v26.4s, v16.4s, v21.s[0]
+    mul     v31.4s, v18.4s, v21.s[0]
+    sqdmulh v25.4s, v0.4s,  v22.s[0]
+    sqdmulh v29.4s, v1.4s,  v22.s[0]
+    sqdmulh v17.4s, v16.4s, v20.s[0]
+    sqdmulh v19.4s, v18.4s, v20.s[0]
+    sqdmulh v24.4s, v24.4s, v30.s[0]
+    sqdmulh v28.4s, v28.4s, v30.s[0]
+    sqdmulh v26.4s, v26.4s, v30.s[0]
+    sqdmulh v31.4s, v31.4s, v30.s[0]
+    shsub   v0.4s,  v25.4s, v24.4s
+    shsub   v1.4s,  v29.4s, v28.4s
+    shsub   v2.4s,  v17.4s, v26.4s
+    shsub   v3.4s,  v19.4s, v31.4s
     st1     {v0.4s, v1.4s}, [x3], #32
     st1     {v2.4s, v3.4s}, [x4], #32
     subs    w5, w5, #1
@@ -521,6 +525,48 @@ L_dsa_pw_store:
     st1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x0], #64
     subs    w11, w11, #1
     b.ne    L_dsa_pw_loop
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_pointwise_premul_arm64(int32_t r[256], const int32_t a[256],
+//                                        const int32_t c[256], const int32_t c_qinv[256])
+//   Computes r[i] = mont_mul(a[i], c[i]) using pre-twisted c_qinv[i] = c[i] * qinv!
+//   Eliminates 64 NEON mul(..., qinv) + branch per polynomial across all c*s1, c*s2, c*t0!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_premul_arm64)
+SYM(fsus_mldsa_pointwise_premul_arm64):
+    movz    w9, #0xE001
+    movk    w9, #0x007F, lsl #16
+    dup     v30.4s, w9                  // q = 8380417
+    mov     w11, #16                    // 16 * 16 = 256 coeffs
+
+    .p2align 4
+L_dsa_pw_pre_loop:
+    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x1], #64
+    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x2], #64
+    ld1     {v16.4s, v17.4s, v18.4s, v19.4s}, [x3], #64
+
+    mul     v20.4s, v0.4s, v16.4s
+    mul     v21.4s, v1.4s, v17.4s
+    mul     v22.4s, v2.4s, v18.4s
+    mul     v23.4s, v3.4s, v19.4s
+    sqdmulh v24.4s, v0.4s, v4.4s
+    sqdmulh v25.4s, v1.4s, v5.4s
+    sqdmulh v26.4s, v2.4s, v6.4s
+    sqdmulh v27.4s, v3.4s, v7.4s
+    sqdmulh v20.4s, v20.4s, v30.s[0]
+    sqdmulh v21.4s, v21.4s, v30.s[0]
+    sqdmulh v22.4s, v22.4s, v30.s[0]
+    sqdmulh v23.4s, v23.4s, v30.s[0]
+    shsub   v0.4s,  v24.4s, v20.4s
+    shsub   v1.4s,  v25.4s, v21.4s
+    shsub   v2.4s,  v26.4s, v22.4s
+    shsub   v3.4s,  v27.4s, v23.4s
+
+    st1     {v0.4s, v1.4s, v2.4s, v3.4s}, [x0], #64
+    subs    w11, w11, #1
+    b.ne    L_dsa_pw_pre_loop
     ret
 
 // -----------------------------------------------------------------------------

@@ -25,6 +25,8 @@ import fsus.drbg;
 extern "C" void fsus_mldsa_ntt_arm64(std::int32_t a[256], const std::int32_t* zetas, const std::int32_t* zetas_qinv) noexcept;
 extern "C" void fsus_mldsa_invntt_arm64(std::int32_t a[256], const std::int32_t* inv_zetas, const std::int32_t* inv_zetas_qinv) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_arm64(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
+extern "C" void fsus_mldsa_pointwise_premul_arm64(
+    std::int32_t r[256], const std::int32_t a[256], const std::int32_t c[256], const std::int32_t c_qinv[256]) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_arm64(std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256]) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_sub_arm64(
     std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256],
@@ -128,6 +130,16 @@ consteval DsaTables build_dsa_tables() noexcept {
     }
     t.inv_zetas[255] = kDsaMontF;
     t.inv_zetas_qinv[255] = static_cast<std::int32_t>(static_cast<std::uint32_t>(kDsaMontF) * kDsaQInv);
+    // Fuse last-stage InvNTT (len=128) -zetas[1] with final scale kDsaMontF (saves 128 Mont muls/InvNTT!)
+    {
+        const std::int64_t prod = static_cast<std::int64_t>(-t.zetas[1]) * kDsaMontF;
+        const std::int32_t red_t = static_cast<std::int32_t>(static_cast<std::uint32_t>(prod) * kDsaQInv);
+        std::int32_t f_z1 = static_cast<std::int32_t>((prod - static_cast<std::int64_t>(red_t) * kDsaQ) >> 32);
+        if (f_z1 > kDsaQ / 2) f_z1 -= kDsaQ;
+        if (f_z1 < -kDsaQ / 2) f_z1 += kDsaQ;
+        t.inv_zetas[254] = f_z1;
+        t.inv_zetas_qinv[254] = static_cast<std::int32_t>(static_cast<std::uint32_t>(f_z1) * kDsaQInv);
+    }
     return t;
 }
 
@@ -196,7 +208,7 @@ void dsa_poly_invntt(std::int32_t a[256]) noexcept {
 #endif
 }
 
-void dsa_poly_pointwise_acc(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], bool acc) noexcept {
+[[maybe_unused]] void dsa_poly_pointwise_acc(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], bool acc) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_pointwise_acc_arm64(r, a, b, acc ? 1 : 0);
 #elif defined(__x86_64__) && defined(__AVX2__)
@@ -206,6 +218,30 @@ void dsa_poly_pointwise_acc(std::int32_t r[256], const std::int32_t a[256], cons
         const std::int32_t prod = dsa_mont_reduce(static_cast<std::int64_t>(a[i]) * b[i]);
         r[i] = acc ? (r[i] + prod) : prod;
     }
+#endif
+}
+
+inline void dsa_poly_precompute_qinv(std::int32_t c_qinv[256], const std::int32_t c[256]) noexcept {
+#if defined(__aarch64__)
+    const int32x4_t vqinv = vdupq_n_s32(static_cast<std::int32_t>(kDsaQInv));
+    for (int i = 0; i < 256; i += 8) {
+        vst1q_s32(c_qinv + i + 0, vmulq_s32(vld1q_s32(c + i + 0), vqinv));
+        vst1q_s32(c_qinv + i + 4, vmulq_s32(vld1q_s32(c + i + 4), vqinv));
+    }
+#else
+    (void)c_qinv;
+    (void)c;
+#endif
+}
+
+inline void dsa_poly_pointwise_c(
+    std::int32_t r[256], const std::int32_t a[256],
+    const std::int32_t c[256], const std::int32_t c_qinv[256]) noexcept {
+#if defined(__aarch64__)
+    fsus_mldsa_pointwise_premul_arm64(r, a, c, c_qinv);
+#else
+    (void)c_qinv;
+    dsa_poly_pointwise_acc(r, c, a, false);
 #endif
 }
 
@@ -248,7 +284,7 @@ void dsa_polyvec_dot5_sub(
 #endif
 }
 
-void dsa_poly_reduce(std::int32_t a[256]) noexcept {
+[[maybe_unused]] void dsa_poly_reduce(std::int32_t a[256]) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const int32x4_t vq = vdupq_n_s32(kDsaQ);
     const int32x4_t vhalf = vdupq_n_s32(1 << 22);
@@ -267,6 +303,147 @@ void dsa_poly_reduce(std::int32_t a[256]) noexcept {
     }
 #else
     for (int i = 0; i < 256; ++i) a[i] = dsa_reduce32(a[i]);
+#endif
+}
+
+// Fused single-pass reduce32 + constant-time infinity-norm check: returns true iff max_i |a[i]| >= bound
+[[nodiscard]] bool dsa_poly_reduce_chknorm(std::int32_t a[256], std::int32_t bound) noexcept {
+    if (bound > (kDsaQ - 1) / 8) return true;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int32x4_t vq = vdupq_n_s32(kDsaQ);
+    const int32x4_t vhalf = vdupq_n_s32(1 << 22);
+    const int32x4_t vbound = vdupq_n_s32(bound);
+    uint32x4_t acc0 = vdupq_n_u32(0), acc1 = vdupq_n_u32(0);
+    for (int i = 0; i < 256; i += 8) {
+        const int32x4_t v0 = vld1q_s32(a + i + 0);
+        const int32x4_t v1 = vld1q_s32(a + i + 4);
+        const int32x4_t r0 = vmlsq_s32(v0, vshrq_n_s32(vaddq_s32(v0, vhalf), 23), vq);
+        const int32x4_t r1 = vmlsq_s32(v1, vshrq_n_s32(vaddq_s32(v1, vhalf), 23), vq);
+        vst1q_s32(a + i + 0, r0);
+        vst1q_s32(a + i + 4, r1);
+        acc0 = vorrq_u32(acc0, vcgeq_s32(vabsq_s32(r0), vbound));
+        acc1 = vorrq_u32(acc1, vcgeq_s32(vabsq_s32(r1), vbound));
+    }
+    return vmaxvq_u32(vorrq_u32(acc0, acc1)) != 0u;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256i vq = _mm256_set1_epi32(kDsaQ);
+    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
+    const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
+    __m256i acc = _mm256_setzero_si256();
+    for (int i = 0; i < 256; i += 8) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
+        const __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i), r);
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r), vbound_m1));
+    }
+    return _mm256_movemask_epi8(acc) != 0;
+#else
+    std::uint32_t bad = 0;
+    for (int i = 0; i < 256; ++i) {
+        const std::int32_t r = dsa_reduce32(a[i]);
+        a[i] = r;
+        const std::int32_t s = r >> 31;
+        const std::int32_t abs_r = r - (s & (2 * r));
+        bad |= sec::ct_ge_u32(static_cast<std::uint32_t>(abs_r), static_cast<std::uint32_t>(bound));
+    }
+    return bad != 0u;
+#endif
+}
+
+// Fused single-pass dst = reduce32(a + b) + constant-time infinity-norm check
+[[nodiscard]] bool dsa_poly_add_reduce_chknorm(
+    std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256], std::int32_t bound) noexcept {
+    if (bound > (kDsaQ - 1) / 8) return true;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int32x4_t vq = vdupq_n_s32(kDsaQ);
+    const int32x4_t vhalf = vdupq_n_s32(1 << 22);
+    const int32x4_t vbound = vdupq_n_s32(bound);
+    uint32x4_t acc0 = vdupq_n_u32(0), acc1 = vdupq_n_u32(0);
+    for (int i = 0; i < 256; i += 8) {
+        const int32x4_t v0 = vaddq_s32(vld1q_s32(a + i + 0), vld1q_s32(b + i + 0));
+        const int32x4_t v1 = vaddq_s32(vld1q_s32(a + i + 4), vld1q_s32(b + i + 4));
+        const int32x4_t r0 = vmlsq_s32(v0, vshrq_n_s32(vaddq_s32(v0, vhalf), 23), vq);
+        const int32x4_t r1 = vmlsq_s32(v1, vshrq_n_s32(vaddq_s32(v1, vhalf), 23), vq);
+        vst1q_s32(dst + i + 0, r0);
+        vst1q_s32(dst + i + 4, r1);
+        acc0 = vorrq_u32(acc0, vcgeq_s32(vabsq_s32(r0), vbound));
+        acc1 = vorrq_u32(acc1, vcgeq_s32(vabsq_s32(r1), vbound));
+    }
+    return vmaxvq_u32(vorrq_u32(acc0, acc1)) != 0u;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256i vq = _mm256_set1_epi32(kDsaQ);
+    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
+    const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
+    __m256i acc = _mm256_setzero_si256();
+    for (int i = 0; i < 256; i += 8) {
+        const __m256i v = _mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
+        const __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r), vbound_m1));
+    }
+    return _mm256_movemask_epi8(acc) != 0;
+#else
+    std::uint32_t bad = 0;
+    for (int i = 0; i < 256; ++i) {
+        const std::int32_t r = dsa_reduce32(a[i] + b[i]);
+        dst[i] = r;
+        const std::int32_t s = r >> 31;
+        const std::int32_t abs_r = r - (s & (2 * r));
+        bad |= sec::ct_ge_u32(static_cast<std::uint32_t>(abs_r), static_cast<std::uint32_t>(bound));
+    }
+    return bad != 0u;
+#endif
+}
+
+// Fused single-pass dst = reduce32(a - b) + constant-time infinity-norm check
+[[nodiscard]] bool dsa_poly_sub_reduce_chknorm(
+    std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256], std::int32_t bound) noexcept {
+    if (bound > (kDsaQ - 1) / 8) return true;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int32x4_t vq = vdupq_n_s32(kDsaQ);
+    const int32x4_t vhalf = vdupq_n_s32(1 << 22);
+    const int32x4_t vbound = vdupq_n_s32(bound);
+    uint32x4_t acc0 = vdupq_n_u32(0), acc1 = vdupq_n_u32(0);
+    for (int i = 0; i < 256; i += 8) {
+        const int32x4_t v0 = vsubq_s32(vld1q_s32(a + i + 0), vld1q_s32(b + i + 0));
+        const int32x4_t v1 = vsubq_s32(vld1q_s32(a + i + 4), vld1q_s32(b + i + 4));
+        const int32x4_t r0 = vmlsq_s32(v0, vshrq_n_s32(vaddq_s32(v0, vhalf), 23), vq);
+        const int32x4_t r1 = vmlsq_s32(v1, vshrq_n_s32(vaddq_s32(v1, vhalf), 23), vq);
+        vst1q_s32(dst + i + 0, r0);
+        vst1q_s32(dst + i + 4, r1);
+        acc0 = vorrq_u32(acc0, vcgeq_s32(vabsq_s32(r0), vbound));
+        acc1 = vorrq_u32(acc1, vcgeq_s32(vabsq_s32(r1), vbound));
+    }
+    return vmaxvq_u32(vorrq_u32(acc0, acc1)) != 0u;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256i vq = _mm256_set1_epi32(kDsaQ);
+    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
+    const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
+    __m256i acc = _mm256_setzero_si256();
+    for (int i = 0; i < 256; i += 8) {
+        const __m256i v = _mm256_sub_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
+        const __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r), vbound_m1));
+    }
+    return _mm256_movemask_epi8(acc) != 0;
+#else
+    std::uint32_t bad = 0;
+    for (int i = 0; i < 256; ++i) {
+        const std::int32_t r = dsa_reduce32(a[i] - b[i]);
+        dst[i] = r;
+        const std::int32_t s = r >> 31;
+        const std::int32_t abs_r = r - (s & (2 * r));
+        bad |= sec::ct_ge_u32(static_cast<std::uint32_t>(abs_r), static_cast<std::uint32_t>(bound));
+    }
+    return bad != 0u;
 #endif
 }
 
@@ -458,7 +635,7 @@ void dsa_freeze_use_hint_pack_w1(
 #endif
 }
 
-void dsa_poly_add_reduce(std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
+[[maybe_unused]] void dsa_poly_add_reduce(std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const int32x4_t vq = vdupq_n_s32(kDsaQ);
     const int32x4_t vhalf = vdupq_n_s32(1 << 22);
@@ -482,7 +659,7 @@ void dsa_poly_add_reduce(std::int32_t dst[256], const std::int32_t a[256], const
 #endif
 }
 
-void dsa_poly_sub_reduce(std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
+[[maybe_unused]] void dsa_poly_sub_reduce(std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const int32x4_t vq = vdupq_n_s32(kDsaQ);
     const int32x4_t vhalf = vdupq_n_s32(1 << 22);
@@ -727,16 +904,17 @@ void dsa_unpack_eta4(std::int32_t p[256], const std::uint8_t* in128) noexcept {
     }
 }
 
-// 20-bit packing for z and y (gamma1 = 2^19 -> 640 bytes per poly)
+// 20-bit packing for z and y (gamma1 = 2^19 -> 640 bytes per poly; 4 coeffs -> 10 bytes via 64+16-bit stores!)
 void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
-    for (std::size_t i = 0; i < 128; ++i) {
-        const std::uint32_t t0 = static_cast<std::uint32_t>(kDsaGamma1 - p[2 * i + 0]);
-        const std::uint32_t t1 = static_cast<std::uint32_t>(kDsaGamma1 - p[2 * i + 1]);
-        out640[5 * i + 0] = static_cast<std::uint8_t>(t0);
-        out640[5 * i + 1] = static_cast<std::uint8_t>(t0 >> 8);
-        out640[5 * i + 2] = static_cast<std::uint8_t>((t0 >> 16) | (t1 << 4));
-        out640[5 * i + 3] = static_cast<std::uint8_t>(t1 >> 4);
-        out640[5 * i + 4] = static_cast<std::uint8_t>(t1 >> 12);
+    for (std::size_t i = 0; i < 64; ++i) {
+        const std::uint64_t t0 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 0]);
+        const std::uint64_t t1 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 1]);
+        const std::uint64_t t2 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 2]);
+        const std::uint64_t t3 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 3]);
+        const std::uint64_t w0 = t0 | (t1 << 20) | (t2 << 40) | ((t3 & 0xFULL) << 60);
+        const std::uint16_t w1 = static_cast<std::uint16_t>(t3 >> 4);
+        std::memcpy(out640 + 10 * i + 0, &w0, 8);
+        std::memcpy(out640 + 10 * i + 8, &w1, 2);
     }
 }
 
@@ -1194,8 +1372,9 @@ bool MlDsa65SigningContext::sign_internal(
 
     alignas(64) std::int32_t y[5][256], y_hat[5][256];
     alignas(64) std::int32_t w[6][256], w1[6][256], w0[6][256];
-    alignas(64) std::int32_t c_poly[256], z[5][256], h_poly[6][256], ct0[6][256];
-    std::uint8_t w1_packed[kDsaK * 128];
+    alignas(64) std::int32_t c_poly[256], c_qinv[256], z[5][256], h_poly[6][256], ct0[6][256];
+    alignas(64) std::uint8_t ch_buf[64 + kDsaK * 128];
+    std::memcpy(ch_buf, mu.data(), 64);
     std::array<std::uint8_t, kDsaCTilde> c_tilde{};
     std::uint8_t hints[6][256];
 
@@ -1211,25 +1390,22 @@ bool MlDsa65SigningContext::sign_internal(
         for (std::size_t i = 0; i < kDsaK; ++i) {
             dsa_polyvec_dot5(w[i], a_hat_[i], y_hat);
             dsa_poly_invntt(w[i]);
-            dsa_freeze_decompose_pack_w1(w[i], w1[i], w0[i], w1_packed + i * 128);
+            dsa_freeze_decompose_pack_w1(w[i], w1[i], w0[i], ch_buf + 64 + i * 128);
         }
 
-        // c_tilde = SHAKE256(mu || w1Encode(w1), 48)
-        KeccakSponge ch_xof(136, 0x1Fu);
-        ch_xof.absorb(mu);
-        ch_xof.absorb(w1_packed);
-        ch_xof.squeeze(c_tilde);
+        // c_tilde = SHAKE256(mu || w1Encode(w1), 48) over pre-staged contiguous 832 B buffer
+        shake256(ch_buf, c_tilde);
 
         dsa_sample_in_ball(c_poly, c_tilde);
         dsa_poly_ntt(c_poly);
+        dsa_poly_precompute_qinv(c_qinv, c_poly);
 
         // z = y + NTT^-1(c_hat * s1_hat); reject if ||z||_inf >= gamma1 - beta
         bool reject = false;
         for (std::size_t j = 0; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(z[j], c_poly, s1_hat_[j], false);
+            dsa_poly_pointwise_c(z[j], s1_hat_[j], c_poly, c_qinv);
             dsa_poly_invntt(z[j]);
-            dsa_poly_add_reduce(z[j], z[j], y[j]);
-            if (dsa_poly_chknorm(z[j], kDsaGamma1 - kDsaBeta)) {
+            if (dsa_poly_add_reduce_chknorm(z[j], z[j], y[j], kDsaGamma1 - kDsaBeta)) {
                 reject = true;
                 break;
             }
@@ -1238,10 +1414,9 @@ bool MlDsa65SigningContext::sign_internal(
 
         // r0 = LowBits(w - c*s2) = w0 - NTT^-1(c_hat * s2_hat); reject if ||r0||_inf >= gamma2 - beta
         for (std::size_t i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(h_poly[i], c_poly, s2_hat_[i], false);
+            dsa_poly_pointwise_c(h_poly[i], s2_hat_[i], c_poly, c_qinv);
             dsa_poly_invntt(h_poly[i]);
-            dsa_poly_sub_reduce(h_poly[i], w0[i], h_poly[i]);
-            if (dsa_poly_chknorm(h_poly[i], kDsaGamma2 - kDsaBeta)) {
+            if (dsa_poly_sub_reduce_chknorm(h_poly[i], w0[i], h_poly[i], kDsaGamma2 - kDsaBeta)) {
                 reject = true;
                 break;
             }
@@ -1251,10 +1426,9 @@ bool MlDsa65SigningContext::sign_internal(
         // c*t0; reject if ||c*t0||_inf >= gamma2; compute hints and check weight <= omega = 55
         std::size_t hint_weight = 0;
         for (std::size_t i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(ct0[i], c_poly, t0_hat_[i], false);
+            dsa_poly_pointwise_c(ct0[i], t0_hat_[i], c_poly, c_qinv);
             dsa_poly_invntt(ct0[i]);
-            dsa_poly_reduce(ct0[i]);
-            if (dsa_poly_chknorm(ct0[i], kDsaGamma2)) {
+            if (dsa_poly_reduce_chknorm(ct0[i], kDsaGamma2)) {
                 reject = true;
                 break;
             }

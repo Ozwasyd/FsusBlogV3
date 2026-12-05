@@ -4,7 +4,7 @@
 > **Audience**: Contributors, maintainers, and release engineers
 > **Authority**: Authoritative build graph and code generators live in `tools/build.py`, `tools/generate_wire.py`, `tools/embed_resources.py`, and `src/**/*.cppm`.
 
-FsusBlogV3 is structured as **38 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 7 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
+FsusBlogV3 is structured as **38 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
 
 ## 1. Complete C++23 Named Module DAG (38 Modules)
 

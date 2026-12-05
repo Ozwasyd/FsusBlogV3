@@ -629,6 +629,16 @@ consteval KemTables build_kem_tables() noexcept {
     }
     t.inv_zetas[127] = kKemMontF;
     t.inv_zetas_qinv[127] = static_cast<std::int16_t>(static_cast<std::int32_t>(kKemMontF) * kKemQInv);
+    // Fuse last-stage InvNTT (len=128) zeta[1] with final scale kKemMontF = 1441 (saves 128 Mont muls/InvNTT!)
+    {
+        const std::int32_t prod = static_cast<std::int32_t>(t.zetas[1]) * kKemMontF;
+        const std::int16_t red_t = static_cast<std::int16_t>(static_cast<std::int16_t>(prod) * kKemQInv);
+        std::int16_t f_z1 = static_cast<std::int16_t>((prod - static_cast<std::int32_t>(red_t) * kKemQ) >> 16);
+        if (f_z1 > kKemQ / 2) f_z1 = static_cast<std::int16_t>(f_z1 - kKemQ);
+        if (f_z1 < -kKemQ / 2) f_z1 = static_cast<std::int16_t>(f_z1 + kKemQ);
+        t.inv_zetas[126] = f_z1;
+        t.inv_zetas_qinv[126] = static_cast<std::int16_t>(static_cast<std::int32_t>(f_z1) * kKemQInv);
+    }
     for (int i = 0; i < 64; ++i) {
         const auto z = t.zetas[static_cast<std::size_t>(64 + i)];
         const auto nz = static_cast<std::int16_t>(-z);

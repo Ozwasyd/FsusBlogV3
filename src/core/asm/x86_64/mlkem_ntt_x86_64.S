@@ -460,7 +460,8 @@ L_avx2_kem_intt_l6_in:
     cmpq    $2, %r8
     jne     L_avx2_kem_intt_l6
 
-    // Layer len = 128 + scale by f = inv_zetas[127] = 1441
+    // Layer len = 128 fused with final scale by f = inv_zetas[127] = 1441!
+    // inv_zetas[126] = mont_reduce(zetas[1] * f), eliminating 128 Mont muls per InvNTT!
     vpbroadcastw 252(%rsi), %ymm10
     vpbroadcastw 252(%rdx), %ymm11
     vpbroadcastw 254(%rsi), %ymm6
@@ -471,9 +472,8 @@ L_avx2_kem_intt_l7:
     vmovdqu 256(%rdi, %rcx), %ymm1
     vpsubw  %ymm0, %ymm1, %ymm2
     vpaddw  %ymm1, %ymm0, %ymm0
-    AVX2_KEM_FQMUL %ymm1, %ymm2, %ymm10, %ymm11
     AVX2_KEM_FQMUL %ymm0, %ymm0, %ymm6, %ymm7
-    AVX2_KEM_FQMUL %ymm1, %ymm1, %ymm6, %ymm7
+    AVX2_KEM_FQMUL %ymm1, %ymm2, %ymm10, %ymm11
     vmovdqu %ymm0, (%rdi, %rcx)
     vmovdqu %ymm1, 256(%rdi, %rcx)
     addq    $32, %rcx

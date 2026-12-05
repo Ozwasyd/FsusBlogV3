@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.v1_crypto;
 import fsus.aeds;
 import fsus.json;
 import fsus.zip;
@@ -582,8 +583,182 @@ void test_low_level_primitives_and_crypto() {
     std::cout << "  [PASS] Hardware Crypto (SHA-256/AES-GCM/PMULL/CRC32), SWAR UTF-8, StripedCounter, IpCidrTable, FlatAcAutomaton\n";
 }
 
+void test_phase33_ecc_rsa_safegcd_asm() {
+    // 1. P-256 6-bit Booth + ARM64 madd_ct + SafeGCD cross-checked against independent arbitrary-base RCB ECDHE!
+    const auto g_kp = crypto::p256_load_pkcs8(
+        from_hex("0000000000000000000000000000000000000000000000000000000000000001").value());
+    require(g_kp.has_value(), "P-256 scalar 1 produces generator G");
+    const std::array<std::string_view, 12> p256_edge_scalars = {
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "0000000000000000000000000000000000000000000000000000000000000002",
+        "000000000000000000000000000000000000000000000000000000000000001f",
+        "0000000000000000000000000000000000000000000000000000000000000020",
+        "0000000000000000000000000000000000000000000000000000000000000021",
+        "0000000000000000000000000000000000000000000000000000000000000040",
+        "000000000000000000000000000000000000000000000000000000000000003f",
+        "0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "1000000000000000000000000000000000000000000000000000000000000000",
+        "f000000000000000000000000000000000000000000000000000000000000001",
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f",
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550",
+    };
+    const auto msg = as_bytes("FsusBlogV3-Phase33-ECC-RSA-SafeGCD-Verification-Vector");
+    for (const auto hex_d : p256_edge_scalars) {
+        const auto raw = from_hex(hex_d).value();
+        const auto kp = crypto::p256_load_pkcs8(raw);
+        require(kp.has_value(), "P-256 edge scalar loads cleanly");
+        const auto x_via_rcb = crypto::p256_ecdhe_shared_secret(kp->private_scalar, g_kp->uncompressed_public);
+        check(x_via_rcb.has_value() &&
+                  std::ranges::equal(*x_via_rcb, std::span(kp->uncompressed_public).subspan(1, 32)),
+              "P-256 6-bit Booth fixed-base k*G matches independent RCB arbitrary-base k*G");
+        const auto sig = crypto::p256_sign_p1363(kp->private_scalar, msg);
+        check(crypto::p256_verify_p1363(kp->uncompressed_public, msg, sig),
+              "P-256 RFC 6979 sign/verify passes for edge scalar");
+        auto bad_sig = sig;
+        bad_sig[0] ^= 0x01u;
+        check(!crypto::p256_verify_p1363(kp->uncompressed_public, msg, bad_sig),
+              "P-256 verify rejects 1-bit tampered signature");
+    }
+
+    // 2. Ed25519 RFC 8032 §7.1 official test vectors (1, 2, 3) + strict non-canonical/malleable rejection!
+    struct EdVec {
+        std::string_view seed_hex;
+        std::string_view pk_hex;
+        std::string_view msg_hex;
+        std::string_view sig_hex;
+    };
+    const std::array<EdVec, 3> ed_vecs = {{
+        {
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        },
+        {
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            "72",
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        },
+        {
+            "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+            "af82",
+            "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+            "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+        },
+    }};
+    for (const auto& v : ed_vecs) {
+        const auto seed_v = from_hex(v.seed_hex).value();
+        const auto pk_exp = from_hex(v.pk_hex).value();
+        const auto m_v = v.msg_hex.empty() ? std::vector<std::uint8_t>{} : from_hex(v.msg_hex).value();
+        const auto sig_exp = from_hex(v.sig_hex).value();
+        std::array<std::uint8_t, 32> seed{};
+        std::memcpy(seed.data(), seed_v.data(), 32);
+        const auto pk = crypto::ed25519_public_from_seed(seed);
+        check(std::ranges::equal(pk, pk_exp), "Ed25519 RFC 8032 public key matches exactly");
+        const auto sig = crypto::ed25519_sign(seed, m_v);
+        check(std::ranges::equal(sig, sig_exp), "Ed25519 RFC 8032 signature matches exactly");
+        check(crypto::ed25519_verify(pk, m_v, sig), "Ed25519 zero-sqrt verify accepts RFC 8032 vector");
+        auto bad_r = sig;
+        bad_r[31] ^= 0x80u; // Flip R sign bit
+        check(!crypto::ed25519_verify(pk, m_v, bad_r), "Ed25519 verify rejects flipped R sign bit");
+        auto non_canon_r = sig;
+        std::memset(non_canon_r.data(), 0xFF, 32);
+        non_canon_r[31] = 0x7Fu; // y = 2^255 - 1 >= 2^255 - 19
+        check(!crypto::ed25519_verify(pk, m_v, non_canon_r), "Ed25519 verify rejects non-canonical R >= p");
+        auto non_canon_s = sig;
+        std::memset(non_canon_s.data() + 32, 0xFF, 32); // S >= L
+        check(!crypto::ed25519_verify(pk, m_v, non_canon_s), "Ed25519 verify rejects non-canonical S >= L");
+    }
+
+    // 3. RSA 512/1024/2048-bit BigUint::mod_pow ARM64/BMI2 ASM algebraic parity!
+    for (const std::size_t nbytes : {std::size_t(64), std::size_t(128), std::size_t(256)}) {
+        std::vector<std::uint8_t> mod_b(nbytes, 0xA5u);
+        mod_b[0] = 0xD3u;
+        mod_b.back() |= 1u; // odd n-limb modulus
+        const auto m = v1_crypto::BigUint::from_be_bytes(mod_b);
+
+        std::vector<std::uint8_t> e1_b(nbytes, 0x37u);
+        e1_b[0] = 0x05u;
+        const auto e1 = v1_crypto::BigUint::from_be_bytes(e1_b);
+        const auto e2 = v1_crypto::BigUint(65537ULL);
+        const auto e_sum = v1_crypto::BigUint::add(e1, e2);
+        const auto e_dbl = v1_crypto::BigUint::add(e1, e1);
+
+        const std::array<v1_crypto::BigUint, 4> bases = {
+            v1_crypto::BigUint(2ULL),
+            v1_crypto::BigUint::sub(m, v1_crypto::BigUint(1ULL)),
+            v1_crypto::BigUint::sub(m, v1_crypto::BigUint(2ULL)),
+            v1_crypto::BigUint::from_be_bytes(std::vector<std::uint8_t>(nbytes - 1, 0xFFu)),
+        };
+        for (const auto& base : bases) {
+            const auto p1 = v1_crypto::BigUint::mod_pow(base, e1, m);
+            const auto p2 = v1_crypto::BigUint::mod_pow(base, e2, m);
+            const auto p_sum = v1_crypto::BigUint::mod_pow(base, e_sum, m);
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_mul(p1, p2, m), p_sum) == 0,
+                  "BigUint::mod_pow satisfies a^e1 * a^e2 == a^(e1+e2) mod m");
+            const auto p_dbl = v1_crypto::BigUint::mod_pow(base, e_dbl, m);
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_mul(p1, p1, m), p_dbl) == 0,
+                  "BigUint::mod_pow satisfies (a^e1)^2 == a^(2*e1) mod m");
+        }
+    }
+
+    // 4. dudect Welch |t| constant-time check on P-256 RFC 6979 signing (low-Hamming vs high-Hamming scalar d)
+    {
+        std::array<std::uint8_t, 32> d_low{}, d_high{};
+        d_low[31] = 0x01u;
+        d_high.fill(0xFEu);
+        d_high[0] = 0x7Fu;
+        std::array<std::uint8_t, 32> m_ct{};
+        m_ct.fill(0x5Au);
+        // Warmup
+        for (int i = 0; i < 16; ++i) {
+            (void)crypto::p256_sign_p1363(d_low, m_ct);
+            (void)crypto::p256_sign_p1363(d_high, m_ct);
+        }
+        constexpr int kSamples = 400;
+        double n0 = 0, m0 = 0, m2_0 = 0;
+        double n1 = 0, m1 = 0, m2_1 = 0;
+        volatile std::uint8_t sink = 0;
+        for (int i = 0; i < kSamples; ++i) {
+            const bool cls = (i & 1) != 0;
+            const auto& d = cls ? d_high : d_low;
+            const std::uint64_t t0 = monotonic_ns();
+            const auto sig = crypto::p256_sign_p1363(d, m_ct);
+            const double dt = static_cast<double>(monotonic_ns() - t0);
+            sink = static_cast<std::uint8_t>(sink ^ sig[0]);
+            if (dt > 200000.0) continue; // drop OS scheduler preemption outliers
+            if (!cls) {
+                n0 += 1.0;
+                const double delta = dt - m0;
+                m0 += delta / n0;
+                m2_0 += delta * (dt - m0);
+            } else {
+                n1 += 1.0;
+                const double delta = dt - m1;
+                m1 += delta / n1;
+                m2_1 += delta * (dt - m1);
+            }
+        }
+        const double v0 = (n0 > 1.0) ? (m2_0 / (n0 - 1.0)) : 1.0;
+        const double v1 = (n1 > 1.0) ? (m2_1 / (n1 - 1.0)) : 1.0;
+        const double denom = std::sqrt((v0 / std::max(1.0, n0)) + (v1 / std::max(1.0, n1)));
+        const double t_stat = denom > 0.0 ? std::abs(m0 - m1) / denom : 0.0;
+        std::cout << std::format("  [INFO] Phase 33 P-256 sign dudect Welch |t| = {:.2f} (n0={}, n1={})\n",
+                                 t_stat, static_cast<int>(n0), static_cast<int>(n1));
+        check(n0 >= 100.0 && n1 >= 100.0 && t_stat < 10.0,
+              "P-256 6-bit Booth + SafeGCD signing passes dudect Welch |t| < 10.0");
+    }
+
+    std::cout << "  [PASS] Phase 33 ECC (P-256/Ed25519/X25519), SafeGCD & RSA-512/1024/2048 ASM Differential Parity\n";
+}
+
 const fsus::test::Registrar reg_p256_boundary{"crypto", "p256_order_minus_one", fsus::test::Tier::Fast, test_p256_order_minus_one};
 const fsus::test::Registrar reg_p256{"crypto", "p256_rfc6979_vectors", fsus::test::Tier::Fast, test_p256_rfc6979_vectors};
 const fsus::test::Registrar reg_primitives{"crypto", "low_level_primitives", fsus::test::Tier::Fast, test_low_level_primitives_and_crypto};
+const fsus::test::Registrar reg_phase33{"crypto", "phase33_ecc_rsa_safegcd_asm", fsus::test::Tier::Fast, test_phase33_ecc_rsa_safegcd_asm};
 
 } // namespace

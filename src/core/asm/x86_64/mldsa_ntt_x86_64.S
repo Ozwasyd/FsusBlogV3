@@ -252,9 +252,9 @@ L_avx2_dsa_intt_head:
     cmpq    $16, %r10
     jne     L_avx2_dsa_intt_head
 
-    // Layers len = 8, 16, 32, 64, 128 (inv_zetas[224..254])
+    // Layers len = 8, 16, 32, 64 (inv_zetas[224..253])
     movl    $224, %r8d
-    movq    $32, %r9                // byte_len = 32, 64, 128, 256, 512
+    movq    $32, %r9                // byte_len = 32, 64, 128, 256
 L_avx2_dsa_intt_outer:
     xorq    %r10, %r10
 L_avx2_dsa_intt_blk:
@@ -281,19 +281,26 @@ L_avx2_dsa_intt_inner:
     jne     L_avx2_dsa_intt_blk
 
     shlq    $1, %r9
-    cmpq    $1024, %r9
+    cmpq    $512, %r9
     jne     L_avx2_dsa_intt_outer
 
-    // Final scale by f = inv_zetas[255] = 41978
+    // Layer len = 128 fused with final scale by f = inv_zetas[255] = 41978!
+    // inv_zetas[254] = mont_reduce((-zetas[1]) * f) -> saves 128 Mont muls + 1 KiB pass!
+    vpbroadcastd 1016(%rsi), %ymm8
     vpbroadcastd 1020(%rsi), %ymm9
     xorq    %rax, %rax
-L_avx2_dsa_intt_scale:
+L_avx2_dsa_intt_l8:
     vmovdqu (%rdi, %rax), %ymm0
+    vmovdqu 512(%rdi, %rax), %ymm1
+    vpsubd  %ymm1, %ymm0, %ymm2
+    vpaddd  %ymm1, %ymm0, %ymm0
     AVX2_DSA_MONTMUL %ymm0, %ymm0, %ymm9
+    AVX2_DSA_MONTMUL %ymm3, %ymm2, %ymm8
     vmovdqu %ymm0, (%rdi, %rax)
+    vmovdqu %ymm3, 512(%rdi, %rax)
     addq    $32, %rax
-    cmpq    $1024, %rax
-    jne     L_avx2_dsa_intt_scale
+    cmpq    $512, %rax
+    jne     L_avx2_dsa_intt_l8
 
     vzeroupper
     ret

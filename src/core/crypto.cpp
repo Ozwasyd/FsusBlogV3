@@ -23,6 +23,14 @@ import fsus.secure_mem;
 #if defined(__aarch64__)
 extern "C" void fsus_sha256_blocks_arm64(std::uint32_t state[8], const std::uint8_t* blocks, std::size_t nblocks) noexcept;
 extern "C" void fsus_sha512_blocks_arm64(std::uint64_t state[8], const std::uint8_t* blocks, std::size_t nblocks) noexcept;
+extern "C" void fsus_fe25519_mul_arm64(std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
+extern "C" void fsus_fe25519_sq_arm64(std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
+extern "C" void fsus_fe25519_sqn_arm64(std::uint64_t out[4], const std::uint64_t a[4], std::uint64_t count) noexcept;
+extern "C" std::int64_t fsus_safegcd_divsteps62_arm64(
+    std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
+extern "C" void fsus_p256_jac_dbl_n_arm64(std::uint64_t R[12], std::uint64_t count) noexcept;
+extern "C" void fsus_p256_jac_madd_arm64(std::uint64_t R[12], const std::uint64_t Q[8], int neg_y) noexcept;
+extern "C" void fsus_p256_jac_madd_ct_arm64(std::uint64_t R[12], const std::uint64_t Q[8], std::uint64_t nz) noexcept;
 #endif
 
 namespace fsus::crypto {
@@ -4638,25 +4646,224 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     return p256_mont_reduce(a[0], a[1], a[2], a[3], 0, 0, 0, 0);
 }
 
-[[nodiscard]] inline U256 p256_mont_sqrn(U256 a, int count) noexcept {
+[[nodiscard]] inline std::uint64_t hide_ct_mask(std::uint64_t m) noexcept {
+    __asm__ volatile("" : "+r" (m));
+    return m;
+}
+
+// ============================================================================
+// Constant-Time Bernstein-Yang SafeGCD (744 steps = 12 x 62-step batches)
+// Rigorously proven by BY19 Theorem 11.2 (floor((49*256+57)/17) = 741 <= 744)
+// for all 256-bit odd prime moduli (P-256 p, P-256 n, Curve25519 2^255 - 19).
+// Initializing e = init_e computes x^-1 * init_e mod M directly (zero extra Mont muls!).
+// ============================================================================
+using S62 = std::array<std::int64_t, 5>;
+constexpr std::uint64_t kMask62 = (1ULL << 62) - 1ULL;
+
+constexpr S62 kS62P256P = {
+    0x3fffffffffffffffLL, 0x00000003ffffffffLL, 0x0000000000000000LL, 0x3fffffc000000040LL, 0x00000000000000ffLL};
+constexpr std::uint64_t kInv62P256P = 0x3fffffffffffffffULL;
+
+constexpr S62 kS62P256N = {
+    0x33b9cac2fc632551LL, 0x339beab69c5e7a13LL, 0x3ffffffffffffffbLL, 0x3fffffc00000003fLL, 0x00000000000000ffLL};
+constexpr std::uint64_t kInv62P256N = 0x332e375511ff43b1ULL;
+
+constexpr S62 kS62P25519 = {
+    0x3fffffffffffffedLL, 0x3fffffffffffffffLL, 0x3fffffffffffffffLL, 0x3fffffffffffffffLL, 0x000000000000007fLL};
+constexpr std::uint64_t kInv62P25519 = 0x39435e50d79435e5ULL;
+
+[[nodiscard]] inline S62 u256_to_s62(const U256& a) noexcept {
+    return {
+        static_cast<std::int64_t>(a[0] & kMask62),
+        static_cast<std::int64_t>(((a[0] >> 62) | (a[1] << 2)) & kMask62),
+        static_cast<std::int64_t>(((a[1] >> 60) | (a[2] << 4)) & kMask62),
+        static_cast<std::int64_t>(((a[2] >> 58) | (a[3] << 6)) & kMask62),
+        static_cast<std::int64_t>(a[3] >> 56),
+    };
+}
+
+[[nodiscard]] inline U256 s62_to_u256(const S62& v) noexcept {
+    const std::uint64_t v0 = static_cast<std::uint64_t>(v[0]);
+    const std::uint64_t v1 = static_cast<std::uint64_t>(v[1]);
+    const std::uint64_t v2 = static_cast<std::uint64_t>(v[2]);
+    const std::uint64_t v3 = static_cast<std::uint64_t>(v[3]);
+    const std::uint64_t v4 = static_cast<std::uint64_t>(v[4]);
+    return {
+        v0 | (v1 << 62),
+        (v1 >> 2) | (v2 << 60),
+        (v2 >> 4) | (v3 << 58),
+        (v3 >> 6) | (v4 << 56),
+    };
+}
+
+[[nodiscard]] inline std::int64_t safegcd_divsteps62(
+    std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t uvqr[4]) noexcept {
+#if defined(__aarch64__)
+    return fsus_safegcd_divsteps62_arm64(zeta, f0, g0, uvqr);
+#else
+    std::int64_t u = 1, v = 0, q = 0, r = 1;
+    std::uint64_t f = f0, g = g0;
+    for (int i = 0; i < 62; ++i) {
+        const std::int64_t c1 = zeta >> 63;
+        const std::int64_t c2 = -static_cast<std::int64_t>(g & 1ULL);
+        const std::int64_t sw = static_cast<std::int64_t>(hide_ct_mask(static_cast<std::uint64_t>(c1 & c2)));
+        const std::uint64_t usw = static_cast<std::uint64_t>(sw);
+        const std::uint64_t g1 = ((0ULL - f) & usw) | (g & ~usw);
+        f = (g & usw) | (f & ~usw);
+        const std::int64_t q1 = ((-u) & sw) | (q & ~sw);
+        u = (q & sw) | (u & ~sw);
+        const std::int64_t r1 = ((-v) & sw) | (r & ~sw);
+        v = (r & sw) | (v & ~sw);
+        zeta = (zeta ^ sw) - (1 + sw);
+        const std::uint64_t uc2 = static_cast<std::uint64_t>(c2);
+        g = (g1 + (f & uc2)) >> 1;
+        q = q1 + (u & c2);
+        r = r1 + (v & c2);
+        u <<= 1;
+        v <<= 1;
+    }
+    uvqr[0] = u; uvqr[1] = v; uvqr[2] = q; uvqr[3] = r;
+    return zeta;
+#endif
+}
+
+inline void safegcd_update_fg62(S62& f, S62& g, const std::int64_t t[4]) noexcept {
+    __extension__ using i128 = __int128;
+    const std::int64_t u = t[0], v = t[1], q = t[2], r = t[3];
+    i128 cf = i128(u) * f[0] + i128(v) * g[0];
+    i128 cg = i128(q) * f[0] + i128(r) * g[0];
+    cf >>= 62;
+    cg >>= 62;
+    for (std::size_t i = 1; i < 5; ++i) {
+        cf += i128(u) * f[i] + i128(v) * g[i];
+        cg += i128(q) * f[i] + i128(r) * g[i];
+        f[i - 1] = static_cast<std::int64_t>(static_cast<std::uint64_t>(cf) & kMask62);
+        g[i - 1] = static_cast<std::int64_t>(static_cast<std::uint64_t>(cg) & kMask62);
+        cf >>= 62;
+        cg >>= 62;
+    }
+    f[4] = static_cast<std::int64_t>(cf);
+    g[4] = static_cast<std::int64_t>(cg);
+}
+
+inline void safegcd_update_de62(S62& d, S62& e, const std::int64_t t[4], const S62& mod, std::uint64_t inv62) noexcept {
+    __extension__ using i128 = __int128;
+    const std::int64_t u = t[0], v = t[1], q = t[2], r = t[3];
+    const std::int64_t sd = d[4] >> 63;
+    const std::int64_t se = e[4] >> 63;
+    const std::int64_t md_shift = (u & sd) + (v & se);
+    const std::int64_t me_shift = (q & sd) + (r & se);
+
+    i128 cd = i128(u) * d[0] + i128(v) * e[0];
+    i128 ce = i128(q) * d[0] + i128(r) * e[0];
+    const std::uint64_t td = (static_cast<std::uint64_t>(cd) +
+                              static_cast<std::uint64_t>(md_shift) * static_cast<std::uint64_t>(mod[0])) & kMask62;
+    const std::uint64_t te = (static_cast<std::uint64_t>(ce) +
+                              static_cast<std::uint64_t>(me_shift) * static_cast<std::uint64_t>(mod[0])) & kMask62;
+    const std::int64_t md = md_shift - static_cast<std::int64_t>((td * inv62) & kMask62);
+    const std::int64_t me = me_shift - static_cast<std::int64_t>((te * inv62) & kMask62);
+
+    cd += i128(md) * mod[0];
+    ce += i128(me) * mod[0];
+    cd >>= 62;
+    ce >>= 62;
+    for (std::size_t i = 1; i < 5; ++i) {
+        cd += i128(u) * d[i] + i128(v) * e[i] + i128(md) * mod[i];
+        ce += i128(q) * d[i] + i128(r) * e[i] + i128(me) * mod[i];
+        d[i - 1] = static_cast<std::int64_t>(static_cast<std::uint64_t>(cd) & kMask62);
+        e[i - 1] = static_cast<std::int64_t>(static_cast<std::uint64_t>(ce) & kMask62);
+        cd >>= 62;
+        ce >>= 62;
+    }
+    d[4] = static_cast<std::int64_t>(cd);
+    e[4] = static_cast<std::int64_t>(ce);
+}
+
+[[nodiscard]] inline U256 safegcd_normalize_d(S62 d, std::int64_t f4, const S62& mod) noexcept {
+    // 1. If f < 0, negate d in constant time (now d in (-2*M, 2*M))
+    {
+        S62 neg_d{};
+        std::int64_t c = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            c -= d[i];
+            neg_d[i] = static_cast<std::int64_t>(static_cast<std::uint64_t>(c) & kMask62);
+            c >>= 62;
+        }
+        neg_d[4] = c - d[4];
+        const std::int64_t fm = static_cast<std::int64_t>(hide_ct_mask(static_cast<std::uint64_t>(f4 >> 63)));
+        for (std::size_t i = 0; i < 5; ++i) d[i] = (neg_d[i] & fm) | (d[i] & ~fm);
+    }
+    // 2. Conditionally add M twice if d < 0 (now d in [0, 2*M))
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::int64_t dm = static_cast<std::int64_t>(hide_ct_mask(static_cast<std::uint64_t>(d[4] >> 63)));
+        std::int64_t c = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            c += d[i] + (mod[i] & dm);
+            d[i] = static_cast<std::int64_t>(static_cast<std::uint64_t>(c) & kMask62);
+            c >>= 62;
+        }
+        d[4] += c + (mod[4] & dm);
+    }
+    // 3. Conditionally subtract M once if d >= M (now d strictly in [0, M - 1])
+    {
+        S62 sub_d{};
+        std::int64_t c = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            c += d[i] - mod[i];
+            sub_d[i] = static_cast<std::int64_t>(static_cast<std::uint64_t>(c) & kMask62);
+            c >>= 62;
+        }
+        sub_d[4] = c + d[4] - mod[4];
+        const std::int64_t ge_mask = static_cast<std::int64_t>(hide_ct_mask(~static_cast<std::uint64_t>(sub_d[4] >> 63)));
+        for (std::size_t i = 0; i < 5; ++i) d[i] = (sub_d[i] & ge_mask) | (d[i] & ~ge_mask);
+    }
+    return s62_to_u256(d);
+}
+
+// Strict constant-time modular inversion: returns x^-1 * init_e mod M (returns 0 if x == 0).
+[[nodiscard]] inline U256 u256_inv_mod_safegcd_ct(
+    const U256& x, const S62& mod, std::uint64_t inv62, const U256& init_e) noexcept {
+    S62 f = mod;
+    S62 g = u256_to_s62(x);
+    S62 d = {0, 0, 0, 0, 0};
+    S62 e = u256_to_s62(init_e);
+    std::int64_t zeta = -1;
+    std::int64_t uvqr[4];
+    for (int iter = 0; iter < 12; ++iter) {
+        zeta = safegcd_divsteps62(zeta, static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(g[0]), uvqr);
+        safegcd_update_de62(d, e, uvqr, mod, inv62);
+        safegcd_update_fg62(f, g, uvqr);
+    }
+    return safegcd_normalize_d(d, f[4], mod);
+}
+
+// Fast variable-time SafeGCD inversion for PUBLIC inputs only (early-exits when g == 0; ~6.5 batches avg!).
+[[nodiscard]] inline U256 u256_inv_mod_safegcd_vartime(
+    const U256& x, const S62& mod, std::uint64_t inv62, const U256& init_e) noexcept {
+    if (u256_is_zero(x)) return {0, 0, 0, 0};
+    S62 f = mod;
+    S62 g = u256_to_s62(x);
+    S62 d = {0, 0, 0, 0, 0};
+    S62 e = u256_to_s62(init_e);
+    std::int64_t zeta = -1;
+    std::int64_t uvqr[4];
+    for (int iter = 0; iter < 12; ++iter) {
+        zeta = safegcd_divsteps62(zeta, static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(g[0]), uvqr);
+        safegcd_update_de62(d, e, uvqr, mod, inv62);
+        safegcd_update_fg62(f, g, uvqr);
+        if ((g[0] | g[1] | g[2] | g[3] | g[4]) == 0) break;
+    }
+    return safegcd_normalize_d(d, f[4], mod);
+}
+
+[[maybe_unused]] [[nodiscard]] inline U256 p256_mont_sqrn(U256 a, int count) noexcept {
     for (int i = 0; i < count; ++i) a = p256_mont_sqr(a);
     return a;
 }
 
-// Optimal addition chain for P-256 inversion: a^(p-2) mod p (255S + 12M, constant-time)
+// Constant-time P-256 Montgomery inversion: a_mont -> (a^-1)_mont via 744-step Bernstein-Yang SafeGCD!
 [[nodiscard]] inline U256 p256_mont_inv(const U256& a) noexcept {
-    const U256 f2 = p256_mont_mul(p256_mont_sqr(a), a);
-    const U256 f3 = p256_mont_mul(p256_mont_sqr(f2), a);
-    const U256 f6 = p256_mont_mul(p256_mont_sqrn(f3, 3), f3);
-    const U256 f12 = p256_mont_mul(p256_mont_sqrn(f6, 6), f6);
-    const U256 f15 = p256_mont_mul(p256_mont_sqrn(f12, 3), f3);
-    const U256 f30 = p256_mont_mul(p256_mont_sqrn(f15, 15), f15);
-    const U256 f32 = p256_mont_mul(p256_mont_sqrn(f30, 2), f2);
-    U256 t = p256_mont_mul(p256_mont_sqrn(f32, 32), a);
-    t = p256_mont_mul(p256_mont_sqrn(t, 128), f32);
-    t = p256_mont_mul(p256_mont_sqrn(t, 32), f32);
-    t = p256_mont_mul(p256_mont_sqrn(t, 30), f30);
-    return p256_mont_mul(p256_mont_sqrn(t, 2), a);
+    return u256_inv_mod_safegcd_ct(a, kS62P256P, kInv62P256P, kP256R2Mont);
 }
 
 // P-256 scalar field (mod n) Montgomery arithmetic
@@ -4677,7 +4884,7 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     return u256_add_mod(a, U256{0, 0, 0, 0}, kP256N);
 }
 
-[[nodiscard]] inline U256 p256_n_sqr(const U256& a) noexcept {
+[[maybe_unused]] [[nodiscard]] inline U256 p256_n_sqr(const U256& a) noexcept {
 #if defined(__aarch64__)
     // Dedicated 10-mul 4-limb squaring + deferred-carry 4-round Montgomery reduction mod kP256N
     std::uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
@@ -4898,14 +5105,13 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 #endif
 }
 
-[[nodiscard]] inline U256 p256_n_sqrn(U256 a, int count) noexcept {
+[[maybe_unused]] [[nodiscard]] inline U256 p256_n_sqrn(U256 a, int count) noexcept {
     for (int i = 0; i < count; ++i) a = p256_n_sqr(a);
     return a;
 }
 
-// Fast variable-time Binary Extended GCD inversion a^-1 mod M for PUBLIC inputs (6x faster than Fermat!).
-// Strictly used only on public inputs (e.g., ECDSA verify signature s & public key Q); secret ops stay constant-time.
-[[nodiscard]] inline U256 u256_inv_mod_vartime(const U256& a, const U256& mod) noexcept {
+// Fast variable-time Binary Extended GCD inversion a^-1 mod M for PUBLIC inputs.
+[[maybe_unused]] [[nodiscard]] inline U256 u256_inv_mod_vartime(const U256& a, const U256& mod) noexcept {
     if (u256_is_zero(a) || u256_cmp(a, mod) >= 0 || (mod[0] & 1ULL) == 0ULL) return {0, 0, 0, 0};
     U256 u = a;
     U256 v = mod;
@@ -5001,29 +5207,9 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     return is_one(u) ? x1 : x2;
 }
 
-// Fast constant-time inversion mod n (public exponent n-2: high-128 chain + low-128 4-bit window)
-[[nodiscard]] inline U256 p256_n_mont_inv(const U256& a_mont) noexcept {
-    std::array<U256, 16> tbl{};
-    tbl[0] = kP256NOneMont;
-    tbl[1] = a_mont;
-    for (std::size_t i = 2; i < 16; ++i) tbl[i] = p256_n_mul(tbl[i - 1], a_mont);
-    const U256 f4 = tbl[15];
-    const U256 f8 = p256_n_mul(p256_n_sqrn(f4, 4), f4);
-    const U256 f16 = p256_n_mul(p256_n_sqrn(f8, 8), f8);
-    const U256 f32 = p256_n_mul(p256_n_sqrn(f16, 16), f16);
-    const U256 f64 = p256_n_mul(p256_n_sqrn(f32, 32), f32);
-    U256 t = p256_n_mul(p256_n_sqrn(f32, 96), f64);
-    // Low 128 bits of n - 2: {kP256N[0] - 2, kP256N[1]}
-    const std::uint64_t lo_words[2] = {kP256N[0] - 2ULL, kP256N[1]};
-    for (int w = 1; w >= 0; --w) {
-        const std::uint64_t word = lo_words[w];
-        for (int shift = 60; shift >= 0; shift -= 4) {
-            t = p256_n_sqrn(t, 4);
-            const std::size_t nib = static_cast<std::size_t>((word >> shift) & 0xFULL);
-            if (nib != 0) t = p256_n_mul(t, tbl[nib]);
-        }
-    }
-    return t;
+// Constant-time inversion mod n via 744-step Bernstein-Yang SafeGCD!
+[[maybe_unused]] [[nodiscard]] inline U256 p256_n_mont_inv(const U256& a_mont) noexcept {
+    return u256_inv_mod_safegcd_ct(a_mont, kS62P256N, kInv62P256N, kP256NR2Mont);
 }
 
 // ============================================================================
@@ -5032,6 +5218,7 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 struct P256Affine {
     U256 x, y; // Montgomery form
 };
+static_assert(sizeof(P256Affine) == 64 && __builtin_offsetof(P256Affine, y) == 32);
 
 struct P256Proj {
     U256 X, Y, Z; // Projective (X/Z, Y/Z) in Montgomery form; O = (0, 1*R, 0)
@@ -5046,6 +5233,7 @@ struct P256Jac {
         return P256Jac{U256{0, 0, 0, 0}, kP256OneMont, U256{0, 0, 0, 0}};
     }
 };
+static_assert(sizeof(P256Jac) == 96 && __builtin_offsetof(P256Jac, Y) == 32 && __builtin_offsetof(P256Jac, Z) == 64);
 
 // Renes-Costello-Batina (2015) Alg 4: 100% complete projective addition for a = -3 (12M, branchless)
 [[nodiscard]] inline P256Proj p256_rcb_add(const P256Proj& P, const P256Proj& Q) noexcept {
@@ -5193,7 +5381,7 @@ struct P256Jac {
     return {X3, Y3, Z3};
 }
 
-[[nodiscard]] inline P256Jac p256_jac_madd(const P256Jac& P, const P256Affine& Q) noexcept {
+[[maybe_unused]] [[nodiscard]] inline P256Jac p256_jac_madd(const P256Jac& P, const P256Affine& Q) noexcept {
     if (u256_is_zero(P.Z)) return {Q.x, Q.y, kP256OneMont};
     const U256 z1z1 = p256_mont_sqr(P.Z);
     const U256 u2 = p256_mont_mul(Q.x, z1z1);
@@ -5215,74 +5403,76 @@ struct P256Jac {
     return {X3, Y3, Z3};
 }
 
-// L1-resident precomputed fixed-base G table: 64 windows x 8 affine points + 2^256*G + w=7 odd multiples for verify
+// L1D-resident precomputed fixed-base G table: 42 x 32 + 16 affine points (6-bit Booth, 0 top_carry!) + w=8 wNAF for verify
 struct P256BaseTable {
-    std::array<std::array<P256Affine, 8>, 64> win{}; // win[i][j-1] = j * 16^i * G (affine Montgomery)
-    P256Affine top_carry{};                          // 2^256 * G (affine Montgomery)
-    std::array<P256Affine, 32> wnaf_g{};             // [1, 3, ..., 63] * G (affine Montgomery, w=7 wNAF)
+    std::array<std::array<P256Affine, 32>, 42> win{}; // win[w][j-1] = j * 64^w * G (affine Montgomery)
+    std::array<P256Affine, 16> win_top{};             // win_top[j-1] = j * 2^252 * G (j in [1..16])
+    std::array<P256Affine, 64> wnaf_g{};              // [1, 3, ..., 127] * G (affine Montgomery, w=8 wNAF)
 
     static const P256BaseTable& instance() noexcept {
         static const P256BaseTable tbl = [] {
             P256BaseTable out{};
-            // Accumulate 545 projective points, then convert all to affine with 1 Montgomery batch inversion!
-            constexpr std::size_t kTotal = 64 * 8 + 1 + 32;
-            std::array<P256Proj, kTotal> pts{};
+            constexpr std::size_t kTotal = 42 * 32 + 16 + 64;
+            std::vector<P256Proj> pts(kTotal);
             P256Proj base{kP256GxMont, kP256GyMont, kP256OneMont};
             std::size_t idx = 0;
-            for (std::size_t w = 0; w < 64; ++w) {
+            for (std::size_t w = 0; w < 42; ++w) {
                 P256Proj acc = base;
-                for (std::size_t j = 0; j < 8; ++j) {
+                for (std::size_t j = 0; j < 32; ++j) {
                     pts[idx++] = acc;
-                    if (j + 1 < 8) acc = p256_rcb_add(acc, base);
+                    if (j + 1 < 32) acc = p256_rcb_add(acc, base);
                 }
-                for (int d = 0; d < 4; ++d) base = p256_rcb_dbl(base);
+                for (int d = 0; d < 6; ++d) base = p256_rcb_dbl(base);
             }
-            pts[idx++] = base; // 2^256 * G
-            // [1, 3, ..., 63] * G
+            // Top window w = 42 (bits 252..255 + carry in [0..16])
+            {
+                P256Proj acc = base;
+                for (std::size_t j = 0; j < 16; ++j) {
+                    pts[idx++] = acc;
+                    if (j + 1 < 16) acc = p256_rcb_add(acc, base);
+                }
+            }
+            // [1, 3, ..., 127] * G (w = 8 wNAF)
             P256Proj g1{kP256GxMont, kP256GyMont, kP256OneMont};
             P256Proj g2 = p256_rcb_dbl(g1);
             P256Proj gcur = g1;
-            for (std::size_t j = 0; j < 32; ++j) {
+            for (std::size_t j = 0; j < 64; ++j) {
                 pts[idx++] = gcur;
-                if (j + 1 < 32) gcur = p256_rcb_add(gcur, g2);
+                if (j + 1 < 64) gcur = p256_rcb_add(gcur, g2);
             }
             // Montgomery batch inversion on pts[0..kTotal-1].Z
-            std::array<U256, kTotal> prefix{};
+            std::vector<U256> prefix(kTotal);
             prefix[0] = pts[0].Z;
             for (std::size_t i = 1; i < kTotal; ++i) {
                 prefix[i] = p256_mont_mul(prefix[i - 1], pts[i].Z);
             }
             U256 inv_all = p256_mont_inv(prefix[kTotal - 1]);
-            std::array<P256Affine, kTotal> aff{};
+            std::vector<P256Affine> aff(kTotal);
             for (std::size_t i = kTotal; i-- > 0;) {
                 const U256 z_inv = (i == 0) ? inv_all : p256_mont_mul(inv_all, prefix[i - 1]);
                 inv_all = p256_mont_mul(inv_all, pts[i].Z);
                 aff[i] = {p256_mont_mul(pts[i].X, z_inv), p256_mont_mul(pts[i].Y, z_inv)};
             }
             idx = 0;
-            for (std::size_t w = 0; w < 64; ++w) {
-                for (std::size_t j = 0; j < 8; ++j) out.win[w][j] = aff[idx++];
+            for (std::size_t w = 0; w < 42; ++w) {
+                for (std::size_t j = 0; j < 32; ++j) out.win[w][j] = aff[idx++];
             }
-            out.top_carry = aff[idx++];
-            for (std::size_t j = 0; j < 32; ++j) out.wnaf_g[j] = aff[idx++];
+            for (std::size_t j = 0; j < 16; ++j) out.win_top[j] = aff[idx++];
+            for (std::size_t j = 0; j < 64; ++j) out.wnaf_g[j] = aff[idx++];
             return out;
         }();
         return tbl;
     }
 };
 
-[[nodiscard]] inline std::uint64_t hide_ct_mask(std::uint64_t m) noexcept {
-    __asm__ volatile("" : "+r" (m));
-    return m;
-}
-
-[[nodiscard]] inline P256Affine p256_select_affine_ct8(const std::array<P256Affine, 8>& row, std::uint32_t abs_d) noexcept {
+template <std::size_t N>
+[[nodiscard]] inline P256Affine p256_select_affine_ct(const std::array<P256Affine, N>& row, std::uint32_t abs_d) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     uint64x2_t sx0 = vld1q_u64(&row[0].x[0]);
     uint64x2_t sx1 = vld1q_u64(&row[0].x[2]);
     uint64x2_t sy0 = vld1q_u64(&row[0].y[0]);
     uint64x2_t sy1 = vld1q_u64(&row[0].y[2]);
-    for (std::size_t j = 1; j < 8; ++j) {
+    for (std::size_t j = 1; j < N; ++j) {
         const uint64x2_t m = vdupq_n_u64(hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_d == static_cast<std::uint32_t>(j + 1))));
         sx0 = vbslq_u64(m, vld1q_u64(&row[j].x[0]), sx0);
         sx1 = vbslq_u64(m, vld1q_u64(&row[j].x[2]), sx1);
@@ -5300,7 +5490,7 @@ struct P256BaseTable {
     __m128i sx1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].x[2]));
     __m128i sy0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].y[0]));
     __m128i sy1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].y[2]));
-    for (std::size_t j = 1; j < 8; ++j) {
+    for (std::size_t j = 1; j < N; ++j) {
         const std::int64_t ms = static_cast<std::int64_t>(hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_d == static_cast<std::uint32_t>(j + 1))));
         const __m128i m = _mm_set1_epi64x(ms);
         sx0 = _mm_or_si128(_mm_and_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[j].x[0]))), _mm_andnot_si128(m, sx0));
@@ -5316,7 +5506,7 @@ struct P256BaseTable {
     return sel;
 #else
     P256Affine sel = row[0];
-    for (std::size_t j = 1; j < 8; ++j) {
+    for (std::size_t j = 1; j < N; ++j) {
         const std::uint64_t eq = (abs_d == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
         u256_cmov(sel.x, row[j].x, eq);
         u256_cmov(sel.y, row[j].y, eq);
@@ -5379,32 +5569,63 @@ template <bool Complete>
     return {X3, Y3, Z3};
 }
 
-// Constant-time fixed-base scalar multiplication k * G in Jacobian coordinates (7M+4S mixed adds + SIMD CT lookup)
+// Constant-time fixed-base scalar multiplication k * G in Jacobian coordinates
+// Uses 6-bit signed Booth (42 windows + top 4-bit window, direct w=0 init -> only 42 mixed adds!)
 [[nodiscard]] inline P256Jac p256_scalar_mul_g_ct(const U256& k) noexcept {
     const auto& tbl = P256BaseTable::instance();
     P256Jac acc = P256Jac::infinity();
     std::uint32_t carry = 0;
-    for (std::size_t w = 0; w < 64; ++w) {
-        const std::uint32_t raw_nib = static_cast<std::uint32_t>((k[w >> 4] >> ((w & 15u) * 4u)) & 0xFULL);
-        const std::uint32_t nib = raw_nib + carry;
-        const std::uint32_t neg = (nib > 8u) ? 1u : 0u;
+
+    // Window 0 (bits 0..5): direct branchless init from infinity saves 1 full mixed addition!
+    {
+        const std::uint32_t val = static_cast<std::uint32_t>(k[0] & 63ULL);
+        const std::uint32_t neg = (val > 32u) ? 1u : 0u;
         carry = neg;
-        const std::uint32_t abs_d = neg ? (16u - nib) : nib; // in [0..8]
-        P256Affine sel = p256_select_affine_ct8(tbl.win[w], abs_d);
+        const std::uint32_t abs_d = neg ? (64u - val) : val;
+        P256Affine sel = p256_select_affine_ct(tbl.win[0], abs_d);
         const U256 neg_y = p256_neg(sel.y);
         u256_cmov(sel.y, neg_y, neg);
-        // For w < 62, |sum_{i<w} d_i 16^i| < 16^w and |acc +/- sel| < 9 * 16^61 < n, so acc != +/-sel always.
-        // For w >= 62 (and top_carry), use complete CT mixed addition to handle any wrap mod n.
-        const P256Jac added = (w < 62) ? p256_jac_madd_ct<false>(acc, sel) : p256_jac_madd_ct<true>(acc, sel);
+        const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
+        u256_cmov(acc.X, sel.x, nz);
+        u256_cmov(acc.Y, sel.y, nz);
+        u256_cmov(acc.Z, kP256OneMont, nz);
+    }
+
+    // Windows 1..41 (bits 6..251): |acc +/- sel| < 2^252 < n/2 so acc != +/-sel unconditionally!
+    for (std::size_t w = 1; w < 42; ++w) {
+        const std::size_t bit = w * 6;
+        const std::size_t wi = bit >> 6;
+        const std::size_t bi = bit & 63u;
+        std::uint64_t raw = k[wi] >> bi;
+        if (bi > 58 && wi + 1 < 4) raw |= k[wi + 1] << (64u - bi);
+        const std::uint32_t val = static_cast<std::uint32_t>(raw & 63ULL) + carry;
+        const std::uint32_t neg = (val > 32u) ? 1u : 0u;
+        carry = neg;
+        const std::uint32_t abs_d = neg ? (64u - val) : val;
+        P256Affine sel = p256_select_affine_ct(tbl.win[w], abs_d);
+        const U256 neg_y = p256_neg(sel.y);
+        u256_cmov(sel.y, neg_y, neg);
+        const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
+#if defined(__aarch64__)
+        fsus_p256_jac_madd_ct_arm64(acc.X.data(), sel.x.data(), nz);
+#else
+        const P256Jac added = p256_jac_madd_ct<false>(acc, sel);
+        u256_cmov(acc.X, added.X, nz);
+        u256_cmov(acc.Y, added.Y, nz);
+        u256_cmov(acc.Z, added.Z, nz);
+#endif
+    }
+
+    // Top window 42 (bits 252..255 + carry in [0..16]): complete CT mixed addition handles any wrap mod n!
+    {
+        const std::uint32_t abs_d = static_cast<std::uint32_t>(k[3] >> 60) + carry; // in [0..16]
+        const P256Affine sel = p256_select_affine_ct(tbl.win_top, abs_d);
+        const P256Jac added = p256_jac_madd_ct<true>(acc, sel);
         const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
         u256_cmov(acc.X, added.X, nz);
         u256_cmov(acc.Y, added.Y, nz);
         u256_cmov(acc.Z, added.Z, nz);
     }
-    const P256Jac top_added = p256_jac_madd_ct<true>(acc, tbl.top_carry);
-    u256_cmov(acc.X, top_added.X, carry);
-    u256_cmov(acc.Y, top_added.Y, carry);
-    u256_cmov(acc.Z, top_added.Z, carry);
     return acc;
 }
 
@@ -5455,7 +5676,7 @@ template <bool Complete>
 
 template <int W>
 inline void u256_wnaf(const U256& u, std::array<std::int8_t, 257>& naf) noexcept {
-    static_assert(W >= 2 && W <= 7);
+    static_assert(W >= 2 && W <= 8);
     constexpr int kMod = 1 << W;
     constexpr int kHalf = 1 << (W - 1);
     constexpr std::uint64_t kMask = static_cast<std::uint64_t>(kMod - 1);
@@ -5533,12 +5754,11 @@ struct P256JacPre {
     std::array<P256Affine, 8> q_aff{};
     q_aff[0] = Q;
     if (all_nz) [[likely]] {
-        // Montgomery batch inversion on q_jac[1..7].Z using fast vartime Binary GCD!
+        // Montgomery batch inversion on q_jac[1..7].Z using fast public-input SafeGCD (direct Mont output!)
         std::array<U256, 7> pref{};
         pref[0] = q_jac[1].Z;
         for (std::size_t i = 1; i < 7; ++i) pref[i] = p256_mont_mul(pref[i - 1], q_jac[i + 1].Z);
-        // Convert pref[6] from Montgomery -> standard, invert via Binary GCD -> back to Montgomery!
-        U256 inv_all = p256_to_mont(u256_inv_mod_vartime(p256_from_mont(pref[6]), kP256P));
+        U256 inv_all = u256_inv_mod_safegcd_vartime(pref[6], kS62P256P, kInv62P256P, kP256R2Mont);
         for (std::size_t i = 7; i-- > 0;) {
             const U256 zi = (i == 0) ? inv_all : p256_mont_mul(inv_all, pref[i - 1]);
             inv_all = p256_mont_mul(inv_all, q_jac[i + 1].Z);
@@ -5549,28 +5769,51 @@ struct P256JacPre {
     }
 
     std::array<std::int8_t, 257> naf1{}, naf2{};
-    u256_wnaf<7>(u1, naf1);
+    u256_wnaf<8>(u1, naf1);
     u256_wnaf<5>(u2, naf2);
 
     int top = 256;
     while (top >= 0 && naf1[static_cast<std::size_t>(top)] == 0 && naf2[static_cast<std::size_t>(top)] == 0) --top;
 
     P256Jac R = P256Jac::infinity();
-    for (int i = top; i >= 0; --i) {
-        if (!u256_is_zero(R.Z)) R = p256_jac_dbl(R);
-        const int d1 = naf1[static_cast<std::size_t>(i)];
-        if (d1 != 0) {
-            P256Affine pt = tbl.wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
-            if (d1 < 0) pt.y = p256_neg(pt.y);
-            R = p256_jac_madd(R, pt);
+    std::uint64_t pending_dbl = 0;
+    auto flush_dbl = [&]() noexcept {
+        if (pending_dbl > 0) {
+#if defined(__aarch64__)
+            fsus_p256_jac_dbl_n_arm64(R.X.data(), pending_dbl);
+#else
+            for (std::uint64_t k = 0; k < pending_dbl; ++k) R = p256_jac_dbl(R);
+#endif
+            pending_dbl = 0;
         }
+    };
+    for (int i = top; i >= 0; --i) {
+        if (!u256_is_zero(R.Z)) ++pending_dbl;
+        const int d1 = naf1[static_cast<std::size_t>(i)];
         const int d2 = naf2[static_cast<std::size_t>(i)];
+        if (d1 == 0 && d2 == 0) continue;
+        flush_dbl();
+        if (d1 != 0) {
+            const P256Affine& pt = tbl.wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
+#if defined(__aarch64__)
+            fsus_p256_jac_madd_arm64(R.X.data(), pt.x.data(), d1 < 0 ? 1 : 0);
+#else
+            P256Affine tmp = pt;
+            if (d1 < 0) tmp.y = p256_neg(tmp.y);
+            R = p256_jac_madd(R, tmp);
+#endif
+        }
         if (d2 != 0) {
             const std::size_t idx = static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1);
             if (all_nz || idx == 0) [[likely]] {
-                P256Affine pt = q_aff[idx];
-                if (d2 < 0) pt.y = p256_neg(pt.y);
-                R = p256_jac_madd(R, pt);
+                const P256Affine& pt = q_aff[idx];
+#if defined(__aarch64__)
+                fsus_p256_jac_madd_arm64(R.X.data(), pt.x.data(), d2 < 0 ? 1 : 0);
+#else
+                P256Affine tmp = pt;
+                if (d2 < 0) tmp.y = p256_neg(tmp.y);
+                R = p256_jac_madd(R, tmp);
+#endif
             } else {
                 const U256 z2 = p256_mont_sqr(q_jac[idx].Z);
                 const P256JacPre pre{q_jac[idx].X, q_jac[idx].Y, q_jac[idx].Z, z2, p256_mont_mul(q_jac[idx].Z, z2)};
@@ -5578,6 +5821,7 @@ struct P256JacPre {
             }
         }
     }
+    flush_dbl();
     return R;
 }
 
@@ -5815,7 +6059,8 @@ std::array<std::uint8_t, 64> p256_sign_p1363(
                 const U256 rx = p256_from_mont(p256_mont_mul(R.X, p256_mont_sqr(z_inv)));
                 const U256 r = p256_n_reduce(rx);
                 if (!u256_is_zero(r)) {
-                    const U256 k_inv_m = p256_n_mont_inv(p256_n_to_mont(k));
+                    // Direct constant-time SafeGCD: k^-1 * R mod n (skips p256_n_to_mont(k)!)
+                    const U256 k_inv_m = u256_inv_mod_safegcd_ct(k, kS62P256N, kInv62P256N, kP256NOneMont);
                     const U256 r_m = p256_n_to_mont(r);
                     const U256 rd_m = p256_n_mul(r_m, d_mont);
                     const U256 z_plus_rd_m = u256_add_mod(z_mont, rd_m, kP256N);
@@ -5872,8 +6117,8 @@ bool p256_verify_p1363(
 
     const auto digest = Sha256::hash(message);
     const U256 z = p256_n_reduce(u256_from_be(digest));
-    // Public signature scalar s: fast Binary Extended GCD inversion (6x faster than Fermat!)
-    const U256 w_m = p256_n_to_mont(u256_inv_mod_vartime(s, kP256N));
+    // Public signature scalar s: fast variable-time SafeGCD directly into Montgomery form s^-1 * R mod n!
+    const U256 w_m = u256_inv_mod_safegcd_vartime(s, kS62P256N, kInv62P256N, kP256NOneMont);
     // z * (s^-1 * R) * R^-1 = z * s^-1 mod n in 1 Montgomery mul (saves 4 muls vs to_mont+mul+from_mont!)
     const U256 u1 = p256_n_mul(z, w_m);
     const U256 u2 = p256_n_mul(r, w_m);
@@ -5912,158 +6157,232 @@ bool p256_verify_der(
 }
 
 // ============================================================================
-// Constant-Time GF(2^255 - 19) Field Arithmetic (Shared by Ed25519 & X25519)
+// Constant-Time GF(2^255 - 19) Field Arithmetic (Radix-2^64, Shared by Ed25519 & X25519)
 // ============================================================================
 namespace {
 
-using Fe25519 = std::array<std::uint64_t, 5>;
-constexpr std::uint64_t kMask51 = (1ULL << 51) - 1ULL;
-constexpr Fe25519 kFeZero{0, 0, 0, 0, 0};
-constexpr Fe25519 kFeOne{1, 0, 0, 0, 0};
+using Fe25519 = std::array<std::uint64_t, 4>;
+constexpr U256 kP25519 = {
+    0xffffffffffffffedULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL, 0x7fffffffffffffffULL};
+constexpr Fe25519 kFeZero{0, 0, 0, 0};
+constexpr Fe25519 kFeOne{1, 0, 0, 0};
 constexpr Fe25519 kEdD{
-    0x34dca135978a3ULL, 0x1a8283b156ebdULL, 0x5e7a26001c029ULL, 0x739c663a03cbbULL, 0x52036cee2b6ffULL};
+    0x75eb4dca135978a3ULL, 0x00700a4d4141d8abULL, 0x8cc740797779e898ULL, 0x52036cee2b6ffe73ULL};
 constexpr Fe25519 kEd2D{
-    0x69b9426b2f159ULL, 0x35050762add7aULL, 0x3cf44c0038052ULL, 0x6738cc7407977ULL, 0x2406d9dc56dffULL};
+    0xebd69b9426b2f159ULL, 0x00e0149a8283b156ULL, 0x198e80f2eef3d130ULL, 0x2406d9dc56dffce7ULL};
 constexpr Fe25519 kEdSqrtM1{
-    0x61b274a0ea0b0ULL, 0x0d5a5fc8f189dULL, 0x7ef5e9cbd0c60ULL, 0x78595a6804c9eULL, 0x2b8324804fc1dULL};
+    0xc4ee1b274a0ea0b0ULL, 0x2f431806ad2fe478ULL, 0x2b4d00993dfbd7a7ULL, 0x2b8324804fc1df0bULL};
 constexpr Fe25519 kEdBx{
-    0x62d608f25d51aULL, 0x412a4b4f6592aULL, 0x75b7171a4b31dULL, 0x1ff60527118feULL, 0x216936d3cd6e5ULL};
+    0xc9562d608f25d51aULL, 0x692cc7609525a7b2ULL, 0xc0a4e231fdd6dc5cULL, 0x216936d3cd6e53feULL};
 constexpr Fe25519 kEdBy{
-    0x6666666666658ULL, 0x4ccccccccccccULL, 0x1999999999999ULL, 0x3333333333333ULL, 0x6666666666666ULL};
+    0x6666666666666658ULL, 0x6666666666666666ULL, 0x6666666666666666ULL, 0x6666666666666666ULL};
 constexpr Fe25519 kEdBt{
-    0x68ab3a5b7dda3ULL, 0x00eea2a5eadbbULL, 0x2af8df483c27eULL, 0x332b375274732ULL, 0x67875f0fd78b7ULL};
-
-inline void fe_carry(Fe25519& h) noexcept {
-    h[1] += h[0] >> 51; h[0] &= kMask51;
-    h[2] += h[1] >> 51; h[1] &= kMask51;
-    h[3] += h[2] >> 51; h[2] &= kMask51;
-    h[4] += h[3] >> 51; h[3] &= kMask51;
-    h[0] += (h[4] >> 51) * 19ULL; h[4] &= kMask51;
-    h[1] += h[0] >> 51; h[0] &= kMask51;
-}
-
-inline void fe_add_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
-    for (std::size_t i = 0; i < 5; ++i) out[i] = a[i] + b[i];
-}
-
-inline void fe_sub_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
-    // Add 4*p bias so unsigned subtraction never underflows even for unreduced limbs < 2^52.
-    out[0] = (a[0] + ((1ULL << 53) - 76ULL)) - b[0];
-    out[1] = (a[1] + ((1ULL << 53) - 4ULL)) - b[1];
-    out[2] = (a[2] + ((1ULL << 53) - 4ULL)) - b[2];
-    out[3] = (a[3] + ((1ULL << 53) - 4ULL)) - b[3];
-    out[4] = (a[4] + ((1ULL << 53) - 4ULL)) - b[4];
-}
+    0x6dde8ab3a5b7dda3ULL, 0x20f09f80775152f5ULL, 0x66ea4e8e64abe37dULL, 0x67875f0fd78b7665ULL};
 
 inline void fe_add(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
-    fe_add_nc(out, a, b);
-    fe_carry(out);
+#if defined(__aarch64__)
+    std::uint64_t r0, r1, r2, r3, c;
+    const std::uint64_t k38 = 38ULL;
+    __asm__ (
+        "adds %[r0], %[a0], %[b0]\n\t"
+        "adcs %[r1], %[a1], %[b1]\n\t"
+        "adcs %[r2], %[a2], %[b2]\n\t"
+        "adcs %[r3], %[a3], %[b3]\n\t"
+        "csel %[c],  %[k38], xzr, cs\n\t"
+        "adds %[r0], %[r0], %[c]\n\t"
+        "adcs %[r1], %[r1], xzr\n\t"
+        "adcs %[r2], %[r2], xzr\n\t"
+        "adcs %[r3], %[r3], xzr\n\t"
+        "csel %[c],  %[k38], xzr, cs\n\t"
+        "add  %[r0], %[r0], %[c]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3]),
+          [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [k38] "r" (k38)
+        : "cc"
+    );
+    out = {r0, r1, r2, r3};
+#else
+    __extension__ using u128 = unsigned __int128;
+    u128 s = u128{a[0]} + b[0]; std::uint64_t r0 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128{a[1]} + b[1];     std::uint64_t r1 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128{a[2]} + b[2];     std::uint64_t r2 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128{a[3]} + b[3];     std::uint64_t r3 = static_cast<std::uint64_t>(s);
+    const std::uint64_t c1 = static_cast<std::uint64_t>(s >> 64) * 38ULL;
+    s = u128{r0} + c1; r0 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += r1;           r1 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += r2;           r2 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += r3;           r3 = static_cast<std::uint64_t>(s);
+    r0 += static_cast<std::uint64_t>(s >> 64) * 38ULL;
+    out = {r0, r1, r2, r3};
+#endif
 }
 
 inline void fe_sub(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
-    fe_sub_nc(out, a, b);
-    fe_carry(out);
+#if defined(__aarch64__)
+    std::uint64_t r0, r1, r2, r3, c;
+    const std::uint64_t k38 = 38ULL;
+    __asm__ (
+        "subs %[r0], %[a0], %[b0]\n\t"
+        "sbcs %[r1], %[a1], %[b1]\n\t"
+        "sbcs %[r2], %[a2], %[b2]\n\t"
+        "sbcs %[r3], %[a3], %[b3]\n\t"
+        "csel %[c],  %[k38], xzr, cc\n\t"
+        "subs %[r0], %[r0], %[c]\n\t"
+        "sbcs %[r1], %[r1], xzr\n\t"
+        "sbcs %[r2], %[r2], xzr\n\t"
+        "sbcs %[r3], %[r3], xzr\n\t"
+        "csel %[c],  %[k38], xzr, cc\n\t"
+        "sub  %[r0], %[r0], %[c]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a0] "r" (a[0]), [a1] "r" (a[1]), [a2] "r" (a[2]), [a3] "r" (a[3]),
+          [b0] "r" (b[0]), [b1] "r" (b[1]), [b2] "r" (b[2]), [b3] "r" (b[3]),
+          [k38] "r" (k38)
+        : "cc"
+    );
+    out = {r0, r1, r2, r3};
+#else
+    __extension__ using u128 = unsigned __int128;
+    u128 d = u128{a[0]} - b[0]; std::uint64_t r0 = static_cast<std::uint64_t>(d); std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{a[1]} - b[1] - bw; std::uint64_t r1 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{a[2]} - b[2] - bw; std::uint64_t r2 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{a[3]} - b[3] - bw; std::uint64_t r3 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    const std::uint64_t c1 = bw * 38ULL;
+    d = u128{r0} - c1;      r0 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{r1} - bw;      r1 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{r2} - bw;      r2 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{r3} - bw;      r3 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    r0 -= bw * 38ULL;
+    out = {r0, r1, r2, r3};
+#endif
 }
 
-inline void fe_neg(Fe25519& out, const Fe25519& a) noexcept {
-    fe_sub(out, kFeZero, a);
-}
+inline void fe_add_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept { fe_add(out, a, b); }
+inline void fe_sub_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept { fe_sub(out, a, b); }
+inline void fe_neg(Fe25519& out, const Fe25519& a) noexcept { fe_sub(out, kFeZero, a); }
 
 inline void fe_mul(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+#if defined(__aarch64__)
+    fsus_fe25519_mul_arm64(out.data(), a.data(), b.data());
+#else
     __extension__ using u128 = unsigned __int128;
-    const std::uint64_t b1_19 = b[1] * 19ULL;
-    const std::uint64_t b2_19 = b[2] * 19ULL;
-    const std::uint64_t b3_19 = b[3] * 19ULL;
-    const std::uint64_t b4_19 = b[4] * 19ULL;
+    u128 c = u128{a[0]} * b[0]; std::uint64_t t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * b[1];     std::uint64_t t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * b[2];     std::uint64_t t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * b[3];     std::uint64_t t3 = static_cast<std::uint64_t>(c); std::uint64_t t4 = static_cast<std::uint64_t>(c >> 64);
 
-    u128 t0 = u128{a[0]} * b[0]  + u128{a[1]} * b4_19 + u128{a[2]} * b3_19 + u128{a[3]} * b2_19 + u128{a[4]} * b1_19;
-    u128 t1 = u128{a[0]} * b[1]  + u128{a[1]} * b[0]  + u128{a[2]} * b4_19 + u128{a[3]} * b3_19 + u128{a[4]} * b2_19;
-    u128 t2 = u128{a[0]} * b[2]  + u128{a[1]} * b[1]  + u128{a[2]} * b[0]  + u128{a[3]} * b4_19 + u128{a[4]} * b3_19;
-    u128 t3 = u128{a[0]} * b[3]  + u128{a[1]} * b[2]  + u128{a[2]} * b[1]  + u128{a[3]} * b[0]  + u128{a[4]} * b4_19;
-    u128 t4 = u128{a[0]} * b[4]  + u128{a[1]} * b[3]  + u128{a[2]} * b[2]  + u128{a[3]} * b[1]  + u128{a[4]} * b[0];
+    c = u128{a[1]} * b[0] + t1; t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * b[1] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * b[2] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * b[3] + t4; t4 = static_cast<std::uint64_t>(c); std::uint64_t t5 = static_cast<std::uint64_t>(c >> 64);
 
-    t1 += t0 >> 51; out[0] = static_cast<std::uint64_t>(t0) & kMask51;
-    t2 += t1 >> 51; out[1] = static_cast<std::uint64_t>(t1) & kMask51;
-    t3 += t2 >> 51; out[2] = static_cast<std::uint64_t>(t2) & kMask51;
-    t4 += t3 >> 51; out[3] = static_cast<std::uint64_t>(t3) & kMask51;
-    out[0] += static_cast<std::uint64_t>(t4 >> 51) * 19ULL;
-    out[4] = static_cast<std::uint64_t>(t4) & kMask51;
-    out[1] += out[0] >> 51; out[0] &= kMask51;
+    c = u128{a[2]} * b[0] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * b[1] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * b[2] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * b[3] + t5; t5 = static_cast<std::uint64_t>(c); std::uint64_t t6 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{a[3]} * b[0] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * b[1] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * b[2] + t5; t5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * b[3] + t6; t6 = static_cast<std::uint64_t>(c); std::uint64_t t7 = static_cast<std::uint64_t>(c >> 64);
+
+    // Fold upper 256 bits * 38 into lower 256 bits (2^256 == 38 mod 2^255 - 19)
+    c = u128{t0} + u128{t4} * 38ULL; t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{t1} + u128{t5} * 38ULL; t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{t2} + u128{t6} * 38ULL; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{t3} + u128{t7} * 38ULL; t3 = static_cast<std::uint64_t>(c);
+    const std::uint64_t top = static_cast<std::uint64_t>(c >> 64) * 38ULL;
+
+    c = u128{t0} + top; t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += t1;            t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += t2;            t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += t3;            t3 = static_cast<std::uint64_t>(c);
+    t0 += static_cast<std::uint64_t>(c >> 64) * 38ULL;
+    out = {t0, t1, t2, t3};
+#endif
 }
 
-// Dedicated 15-mul squaring (40% fewer 64x64->128 multiplications than fe_mul)
 inline void fe_sq(Fe25519& out, const Fe25519& a) noexcept {
+#if defined(__aarch64__)
+    fsus_fe25519_sq_arm64(out.data(), a.data());
+#else
     __extension__ using u128 = unsigned __int128;
-    const std::uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4];
-    const std::uint64_t a0_2 = a0 * 2ULL;
-    const std::uint64_t a1_2 = a1 * 2ULL;
-    const std::uint64_t a1_38 = a1 * 38ULL;
-    const std::uint64_t a2_38 = a2 * 38ULL;
-    const std::uint64_t a3_19 = a3 * 19ULL;
-    const std::uint64_t a3_38 = a3 * 38ULL;
-    const std::uint64_t a4_19 = a4 * 19ULL;
+    u128 c = u128{a[0]} * a[1];
+    std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * a[2]; std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * a[3]; std::uint64_t r3 = static_cast<std::uint64_t>(c); std::uint64_t r4 = static_cast<std::uint64_t>(c >> 64);
 
-    u128 t0 = u128{a0} * a0   + u128{a1_38} * a4 + u128{a2_38} * a3;
-    u128 t1 = u128{a0_2} * a1 + u128{a2_38} * a4 + u128{a3_19} * a3;
-    u128 t2 = u128{a0_2} * a2 + u128{a1} * a1    + u128{a3_38} * a4;
-    u128 t3 = u128{a0_2} * a3 + u128{a1_2} * a2  + u128{a4_19} * a4;
-    u128 t4 = u128{a0_2} * a4 + u128{a1_2} * a3  + u128{a2} * a2;
+    c = u128{a[1]} * a[2] + r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * a[3] + r4; r4 = static_cast<std::uint64_t>(c); std::uint64_t r5 = static_cast<std::uint64_t>(c >> 64);
 
-    t1 += t0 >> 51; out[0] = static_cast<std::uint64_t>(t0) & kMask51;
-    t2 += t1 >> 51; out[1] = static_cast<std::uint64_t>(t1) & kMask51;
-    t3 += t2 >> 51; out[2] = static_cast<std::uint64_t>(t2) & kMask51;
-    t4 += t3 >> 51; out[3] = static_cast<std::uint64_t>(t3) & kMask51;
-    out[0] += static_cast<std::uint64_t>(t4 >> 51) * 19ULL;
-    out[4] = static_cast<std::uint64_t>(t4) & kMask51;
-    out[1] += out[0] >> 51; out[0] &= kMask51;
+    c = u128{a[2]} * a[3] + r5; r5 = static_cast<std::uint64_t>(c); std::uint64_t r6 = static_cast<std::uint64_t>(c >> 64);
+
+    std::uint64_t r7 = r6 >> 63;
+    r6 = (r6 << 1) | (r5 >> 63);
+    r5 = (r5 << 1) | (r4 >> 63);
+    r4 = (r4 << 1) | (r3 >> 63);
+    r3 = (r3 << 1) | (r2 >> 63);
+    r2 = (r2 << 1) | (r1 >> 63);
+    r1 <<= 1;
+
+    c = u128{a[0]} * a[0]; std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * a[1] + r2; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * a[2] + r4; r4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r5; r5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * a[3] + r6; r6 = static_cast<std::uint64_t>(c); c >>= 64;
+    r7 += static_cast<std::uint64_t>(c);
+
+    c = u128{r0} + u128{r4} * 38ULL; r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{r1} + u128{r5} * 38ULL; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{r2} + u128{r6} * 38ULL; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{r3} + u128{r7} * 38ULL; r3 = static_cast<std::uint64_t>(c);
+    const std::uint64_t top = static_cast<std::uint64_t>(c >> 64) * 38ULL;
+
+    c = u128{r0} + top; r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1;            r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r2;            r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3;            r3 = static_cast<std::uint64_t>(c);
+    r0 += static_cast<std::uint64_t>(c >> 64) * 38ULL;
+    out = {r0, r1, r2, r3};
+#endif
+}
+
+inline void fe_sqn(Fe25519& out, const Fe25519& a, std::uint64_t count) noexcept {
+#if defined(__aarch64__)
+    fsus_fe25519_sqn_arm64(out.data(), a.data(), count);
+#else
+    Fe25519 tmp = a;
+    for (std::uint64_t i = 0; i < count; ++i) fe_sq(tmp, tmp);
+    out = tmp;
+#endif
 }
 
 inline void fe_sq2(Fe25519& out, const Fe25519& a) noexcept {
-    __extension__ using u128 = unsigned __int128;
-    const std::uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4];
-    const std::uint64_t a0_2 = a0 * 2ULL;
-    const std::uint64_t a1_2 = a1 * 2ULL;
-    const std::uint64_t a1_38 = a1 * 38ULL;
-    const std::uint64_t a2_38 = a2 * 38ULL;
-    const std::uint64_t a3_19 = a3 * 19ULL;
-    const std::uint64_t a3_38 = a3 * 38ULL;
-    const std::uint64_t a4_19 = a4 * 19ULL;
-
-    u128 t0 = (u128{a0} * a0   + u128{a1_38} * a4 + u128{a2_38} * a3) * 2U;
-    u128 t1 = (u128{a0_2} * a1 + u128{a2_38} * a4 + u128{a3_19} * a3) * 2U;
-    u128 t2 = (u128{a0_2} * a2 + u128{a1} * a1    + u128{a3_38} * a4) * 2U;
-    u128 t3 = (u128{a0_2} * a3 + u128{a1_2} * a2  + u128{a4_19} * a4) * 2U;
-    u128 t4 = (u128{a0_2} * a4 + u128{a1_2} * a3  + u128{a2} * a2)    * 2U;
-
-    t1 += t0 >> 51; out[0] = static_cast<std::uint64_t>(t0) & kMask51;
-    t2 += t1 >> 51; out[1] = static_cast<std::uint64_t>(t1) & kMask51;
-    t3 += t2 >> 51; out[2] = static_cast<std::uint64_t>(t2) & kMask51;
-    t4 += t3 >> 51; out[3] = static_cast<std::uint64_t>(t3) & kMask51;
-    out[0] += static_cast<std::uint64_t>(t4 >> 51) * 19ULL;
-    out[4] = static_cast<std::uint64_t>(t4) & kMask51;
-    out[1] += out[0] >> 51; out[0] &= kMask51;
+    fe_sq(out, a);
+    fe_add(out, out, out);
 }
 
 inline void fe_mul_a24(Fe25519& out, const Fe25519& a) noexcept {
     __extension__ using u128 = unsigned __int128;
     constexpr std::uint64_t kA24 = 121665ULL;
-    u128 t0 = u128{a[0]} * kA24;
-    u128 t1 = u128{a[1]} * kA24;
-    u128 t2 = u128{a[2]} * kA24;
-    u128 t3 = u128{a[3]} * kA24;
-    u128 t4 = u128{a[4]} * kA24;
-    t1 += t0 >> 51; out[0] = static_cast<std::uint64_t>(t0) & kMask51;
-    t2 += t1 >> 51; out[1] = static_cast<std::uint64_t>(t1) & kMask51;
-    t3 += t2 >> 51; out[2] = static_cast<std::uint64_t>(t2) & kMask51;
-    t4 += t3 >> 51; out[3] = static_cast<std::uint64_t>(t3) & kMask51;
-    out[0] += static_cast<std::uint64_t>(t4 >> 51) * 19ULL;
-    out[4] = static_cast<std::uint64_t>(t4) & kMask51;
-    out[1] += out[0] >> 51; out[0] &= kMask51;
+    u128 c = u128{a[0]} * kA24; std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * kA24;     std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * kA24;     std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * kA24;     std::uint64_t r3 = static_cast<std::uint64_t>(c);
+    const std::uint64_t top = static_cast<std::uint64_t>(c >> 64) * 38ULL;
+    c = u128{r0} + top; r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1;            r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r2;            r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3;            r3 = static_cast<std::uint64_t>(c);
+    r0 += static_cast<std::uint64_t>(c >> 64) * 38ULL;
+    out = {r0, r1, r2, r3};
 }
 
 inline void fe_cswap(Fe25519& a, Fe25519& b, std::uint64_t swap) noexcept {
-    const std::uint64_t mask = 0ULL - (swap & 1ULL);
-    for (std::size_t i = 0; i < 5; ++i) {
+    const std::uint64_t mask = hide_ct_mask(0ULL - (swap & 1ULL));
+    for (std::size_t i = 0; i < 4; ++i) {
         const std::uint64_t t = mask & (a[i] ^ b[i]);
         a[i] ^= t;
         b[i] ^= t;
@@ -6071,109 +6390,80 @@ inline void fe_cswap(Fe25519& a, Fe25519& b, std::uint64_t swap) noexcept {
 }
 
 inline void fe_cmov(Fe25519& dst, const Fe25519& src, std::uint64_t cond) noexcept {
-    const std::uint64_t mask = 0ULL - (cond & 1ULL);
-    for (std::size_t i = 0; i < 5; ++i) dst[i] ^= mask & (dst[i] ^ src[i]);
+    const std::uint64_t mask = hide_ct_mask(0ULL - (cond & 1ULL));
+    for (std::size_t i = 0; i < 4; ++i) dst[i] ^= mask & (dst[i] ^ src[i]);
 }
 
+// Constant-time canonical reduction from [0, 2^256 - 1] -> [0, 2^255 - 20]
+[[nodiscard]] inline U256 fe_to_u256_canon(Fe25519 h) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    const std::uint64_t top = h[3] >> 63;
+    h[3] &= (1ULL << 63) - 1ULL;
+    u128 s = u128{h[0]} + top * 19ULL; h[0] = static_cast<std::uint64_t>(s); s >>= 64;
+    s += h[1];                         h[1] = static_cast<std::uint64_t>(s); s >>= 64;
+    s += h[2];                         h[2] = static_cast<std::uint64_t>(s); s >>= 64;
+    h[3] += static_cast<std::uint64_t>(s);
+    // Now h <= (2^255 - 1) + 19 = p + 37 < 2*p; single branchless cond-sub p brings h into [0, p - 1].
+    u128 d = u128{h[0]} - kP25519[0];      const std::uint64_t d0 = static_cast<std::uint64_t>(d); std::uint64_t bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{h[1]} - kP25519[1] - bw;      const std::uint64_t d1 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{h[2]} - kP25519[2] - bw;      const std::uint64_t d2 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    d = u128{h[3]} - kP25519[3] - bw;      const std::uint64_t d3 = static_cast<std::uint64_t>(d); bw = static_cast<std::uint64_t>(d >> 127);
+    const std::uint64_t mask = hide_ct_mask(0ULL - (1ULL - bw));
+    return {
+        (d0 & mask) | (h[0] & ~mask),
+        (d1 & mask) | (h[1] & ~mask),
+        (d2 & mask) | (h[2] & ~mask),
+        (d3 & mask) | (h[3] & ~mask),
+    };
+}
+
+// Constant-time GF(2^255 - 19) inversion via 744-step Bernstein-Yang SafeGCD!
 inline void fe_invert(Fe25519& out, const Fe25519& z) noexcept {
-    Fe25519 z2{}, z9{}, z11{}, t0{}, t1{}, t2{}, t3{};
-    fe_sq(z2, z);                  // 2
-    fe_sq(t0, z2);                 // 4
-    fe_sq(t0, t0);                 // 8
-    fe_mul(z9, t0, z);             // 9
-    fe_mul(z11, z9, z2);           // 11
-    fe_sq(t0, z11);                // 22
-    fe_mul(t0, t0, z9);            // 2^5 - 1
-
-    fe_sq(t1, t0); for (int i = 1; i < 5; ++i) fe_sq(t1, t1);
-    fe_mul(t1, t1, t0);            // 2^10 - 1
-
-    fe_sq(t2, t1); for (int i = 1; i < 10; ++i) fe_sq(t2, t2);
-    fe_mul(t2, t2, t1);            // 2^20 - 1
-
-    fe_sq(t3, t2); for (int i = 1; i < 20; ++i) fe_sq(t3, t3);
-    fe_mul(t2, t3, t2);            // 2^40 - 1
-
-    fe_sq(t2, t2); for (int i = 1; i < 10; ++i) fe_sq(t2, t2);
-    fe_mul(t1, t2, t1);            // 2^50 - 1
-
-    fe_sq(t2, t1); for (int i = 1; i < 50; ++i) fe_sq(t2, t2);
-    fe_mul(t2, t2, t1);            // 2^100 - 1
-
-    fe_sq(t3, t2); for (int i = 1; i < 100; ++i) fe_sq(t3, t3);
-    fe_mul(t2, t3, t2);            // 2^200 - 1
-
-    fe_sq(t2, t2); for (int i = 1; i < 50; ++i) fe_sq(t2, t2);
-    fe_mul(t2, t2, t1);            // 2^250 - 1
-
-    fe_sq(t2, t2); for (int i = 1; i < 5; ++i) fe_sq(t2, t2);
-    fe_mul(out, t2, z11);          // 2^255 - 21 = p - 2
+    out = u256_inv_mod_safegcd_ct(fe_to_u256_canon(z), kS62P25519, kInv62P25519, U256{1, 0, 0, 0});
 }
 
 inline void fe_pow22523(Fe25519& out, const Fe25519& z) noexcept {
     Fe25519 z2{}, z9{}, z11{}, t0{}, t1{}, t2{}, t3{}, t4{};
     fe_sq(z2, z);
-    fe_sq(t0, z2); fe_sq(t0, t0);
+    fe_sqn(t0, z2, 2);
     fe_mul(z9, t0, z);
     fe_mul(z11, z9, z2);
     fe_sq(t0, z11);
     fe_mul(t0, t0, z9);            // 2^5 - 1
-    fe_sq(t1, t0); for (int i = 1; i < 5; ++i) fe_sq(t1, t1);
+    fe_sqn(t1, t0, 5);
     fe_mul(t1, t1, t0);            // 2^10 - 1
-    fe_sq(t2, t1); for (int i = 1; i < 10; ++i) fe_sq(t2, t2);
+    fe_sqn(t2, t1, 10);
     fe_mul(t2, t2, t1);            // 2^20 - 1
-    fe_sq(t3, t2); for (int i = 1; i < 20; ++i) fe_sq(t3, t3);
+    fe_sqn(t3, t2, 20);
     fe_mul(t2, t3, t2);            // 2^40 - 1
-    fe_sq(t2, t2); for (int i = 1; i < 10; ++i) fe_sq(t2, t2);
+    fe_sqn(t2, t2, 10);
     fe_mul(t1, t2, t1);            // 2^50 - 1
-    fe_sq(t2, t1); for (int i = 1; i < 50; ++i) fe_sq(t2, t2);
+    fe_sqn(t2, t1, 50);
     fe_mul(t2, t2, t1);            // 2^100 - 1
-    fe_sq(t3, t2); for (int i = 1; i < 100; ++i) fe_sq(t3, t3);
+    fe_sqn(t3, t2, 100);
     fe_mul(t4, t3, t2);            // 2^200 - 1
-    fe_sq(t4, t4); for (int i = 1; i < 50; ++i) fe_sq(t4, t4);
+    fe_sqn(t4, t4, 50);
     fe_mul(t4, t4, t1);            // 2^250 - 1
-    fe_sq(t4, t4); fe_sq(t4, t4);
+    fe_sqn(t4, t4, 2);
     fe_mul(out, t4, z);            // 2^252 - 3 = (p - 5) / 8
 }
 
 inline Fe25519 fe_from_bytes(std::span<const std::uint8_t, 32> in) noexcept {
-    const std::uint64_t w0 = read_u64_le(in.data() + 0);
-    const std::uint64_t w1 = read_u64_le(in.data() + 8);
-    const std::uint64_t w2 = read_u64_le(in.data() + 16);
-    const std::uint64_t w3 = read_u64_le(in.data() + 24) & ((1ULL << 63) - 1ULL); // RFC 7748 §5 / RFC 8032: clear MSB
     return Fe25519{
-        w0 & kMask51,
-        ((w0 >> 51) | (w1 << 13)) & kMask51,
-        ((w1 >> 38) | (w2 << 26)) & kMask51,
-        ((w2 >> 25) | (w3 << 39)) & kMask51,
-        (w3 >> 12) & kMask51,
+        read_u64_le(in.data() + 0),
+        read_u64_le(in.data() + 8),
+        read_u64_le(in.data() + 16),
+        read_u64_le(in.data() + 24) & ((1ULL << 63) - 1ULL), // RFC 7748 §5 / RFC 8032: clear MSB
     };
 }
 
 inline std::array<std::uint8_t, 32> fe_to_bytes(Fe25519 h) noexcept {
-    fe_carry(h);
-    fe_carry(h);
-    // Constant-time canonical reduction mod (2^255 - 19): test if h + 19 >= 2^255.
-    Fe25519 t{};
-    t[0] = h[0] + 19ULL;
-    t[1] = h[1] + (t[0] >> 51); t[0] &= kMask51;
-    t[2] = h[2] + (t[1] >> 51); t[1] &= kMask51;
-    t[3] = h[3] + (t[2] >> 51); t[2] &= kMask51;
-    t[4] = h[4] + (t[3] >> 51); t[3] &= kMask51;
-    const std::uint64_t mask = 0ULL - (t[4] >> 51);
-    t[4] &= kMask51;
-    for (std::size_t i = 0; i < 5; ++i) {
-        h[i] = (h[i] & ~mask) | (t[i] & mask);
-    }
-    const std::uint64_t w0 = h[0] | (h[1] << 51);
-    const std::uint64_t w1 = (h[1] >> 13) | (h[2] << 38);
-    const std::uint64_t w2 = (h[2] >> 26) | (h[3] << 25);
-    const std::uint64_t w3 = (h[3] >> 39) | (h[4] << 12);
+    const U256 c = fe_to_u256_canon(h);
     std::array<std::uint8_t, 32> out{};
-    write_u64_le(out.data() + 0, w0);
-    write_u64_le(out.data() + 8, w1);
-    write_u64_le(out.data() + 16, w2);
-    write_u64_le(out.data() + 24, w3);
+    write_u64_le(out.data() + 0,  c[0]);
+    write_u64_le(out.data() + 8,  c[1]);
+    write_u64_le(out.data() + 16, c[2]);
+    write_u64_le(out.data() + 24, c[3]);
     return out;
 }
 
@@ -6278,34 +6568,36 @@ inline void ge_sub(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
 }
 
 struct Ed25519BaseTable {
-    std::array<std::array<GePrecomp, 8>, 32> win{}; // win[i][j-1] = j * 16^(2*i) * B
-    std::array<GePrecomp, 32> wnaf_b{};             // [1, 3, ..., 63] * B (w=7 wNAF)
+    std::array<std::array<GePrecomp, 16>, 51> win{}; // win[i][j-1] = j * 32^i * B (5-bit signed Booth!)
+    GePrecomp top_carry{};                           // 2^255 * B
+    std::array<GePrecomp, 64> wnaf_b{};              // [1, 3, ..., 127] * B (w=8 wNAF)
 
     static const Ed25519BaseTable& instance() noexcept {
         static const Ed25519BaseTable tbl = [] {
             Ed25519BaseTable out{};
-            constexpr std::size_t kTotal = 32 * 8 + 32;
-            std::array<GeP3, kTotal> pts{};
+            constexpr std::size_t kTotal = 51 * 16 + 1 + 64;
+            std::vector<GeP3> pts(kTotal);
             GeP3 base{kEdBx, kEdBy, kFeOne, kEdBt};
             std::size_t idx = 0;
-            for (std::size_t i = 0; i < 32; ++i) {
+            for (std::size_t i = 0; i < 51; ++i) {
                 GeCached base_c{};
                 ge_p3_to_cached(base_c, base);
                 GeP3 acc = base;
-                for (std::size_t j = 0; j < 8; ++j) {
+                for (std::size_t j = 0; j < 16; ++j) {
                     pts[idx++] = acc;
-                    if (j + 1 < 8) {
+                    if (j + 1 < 16) {
                         GeP1P1 t{};
                         ge_add(t, acc, base_c);
                         ge_p1p1_to_p3(acc, t);
                     }
                 }
-                for (int d = 0; d < 8; ++d) {
+                for (int d = 0; d < 5; ++d) {
                     GeP1P1 t{};
                     ge_p2_dbl(t, GeP2{base.X, base.Y, base.Z});
                     ge_p1p1_to_p3(base, t);
                 }
             }
+            pts[idx++] = base; // 2^255 * B
             GeP3 b1{kEdBx, kEdBy, kFeOne, kEdBt};
             GeP1P1 t2{};
             ge_p2_dbl(t2, GeP2{b1.X, b1.Y, b1.Z});
@@ -6314,21 +6606,21 @@ struct Ed25519BaseTable {
             GeCached b2_c{};
             ge_p3_to_cached(b2_c, b2);
             GeP3 cur = b1;
-            for (std::size_t j = 0; j < 32; ++j) {
+            for (std::size_t j = 0; j < 64; ++j) {
                 pts[idx++] = cur;
-                if (j + 1 < 32) {
+                if (j + 1 < 64) {
                     GeP1P1 t{};
                     ge_add(t, cur, b2_c);
                     ge_p1p1_to_p3(cur, t);
                 }
             }
             // Montgomery batch inversion on pts[0..kTotal-1].Z
-            std::array<Fe25519, kTotal> prefix{};
+            std::vector<Fe25519> prefix(kTotal);
             prefix[0] = pts[0].Z;
             for (std::size_t i = 1; i < kTotal; ++i) fe_mul(prefix[i], prefix[i - 1], pts[i].Z);
             Fe25519 inv_all{};
             fe_invert(inv_all, prefix[kTotal - 1]);
-            std::array<GePrecomp, kTotal> pre{};
+            std::vector<GePrecomp> pre(kTotal);
             for (std::size_t i = kTotal; i-- > 0;) {
                 Fe25519 z_inv{};
                 if (i == 0) z_inv = inv_all;
@@ -6343,69 +6635,54 @@ struct Ed25519BaseTable {
                 fe_mul(pre[i].xy2d, xy, kEd2D);
             }
             idx = 0;
-            for (std::size_t i = 0; i < 32; ++i) {
-                for (std::size_t j = 0; j < 8; ++j) out.win[i][j] = pre[idx++];
+            for (std::size_t i = 0; i < 51; ++i) {
+                for (std::size_t j = 0; j < 16; ++j) out.win[i][j] = pre[idx++];
             }
-            for (std::size_t j = 0; j < 32; ++j) out.wnaf_b[j] = pre[idx++];
+            out.top_carry = pre[idx++];
+            for (std::size_t j = 0; j < 64; ++j) out.wnaf_b[j] = pre[idx++];
             return out;
         }();
         return tbl;
     }
 };
 
-// Constant-time fixed-base scalar mul s * B (requires s < 2^255; satisfied by clamped seed & reduced scalars < L)
+// Constant-time fixed-base scalar mul s * B (requires s < 2^255; 51-window 5-bit signed Booth, 0 doublings!)
 [[nodiscard]] inline GeP3 ed_scalarmult_base_ct(std::span<const std::uint8_t, 32> s_le) noexcept {
     const auto& tbl = Ed25519BaseTable::instance();
-    std::array<std::int8_t, 64> e{};
-    std::int32_t carry = 0;
-    for (std::size_t i = 0; i < 32; ++i) {
-        std::int32_t lo = static_cast<std::int32_t>(s_le[i] & 0x0Fu) + carry;
-        carry = (lo > 8) ? 1 : 0;
-        e[2 * i] = static_cast<std::int8_t>(lo - (carry << 4));
-        std::int32_t hi = static_cast<std::int32_t>(s_le[i] >> 4) + carry;
-        carry = (hi > 8) ? 1 : 0;
-        e[2 * i + 1] = static_cast<std::int8_t>(hi - (carry << 4));
-    }
+    const std::uint64_t sw[4] = {
+        read_u64_le(s_le.data() + 0),
+        read_u64_le(s_le.data() + 8),
+        read_u64_le(s_le.data() + 16),
+        read_u64_le(s_le.data() + 24),
+    };
 
-    auto select_ct = [&](std::size_t pos, std::int8_t b) noexcept -> GePrecomp {
-        const std::uint64_t neg = static_cast<std::uint64_t>(b < 0 ? 1 : 0);
-        const std::uint32_t abs_b = static_cast<std::uint32_t>(b < 0 ? -b : b);
+    auto select_ct = [&](std::size_t pos, std::uint32_t abs_b, std::uint64_t neg) noexcept -> GePrecomp {
         GePrecomp q{kFeOne, kFeOne, kFeZero};
 #if defined(__aarch64__) || defined(__ARM_NEON)
         uint64x2_t yp0 = vld1q_u64(q.yplusx.data() + 0), yp1 = vld1q_u64(q.yplusx.data() + 2);
-        std::uint64_t yp4 = q.yplusx[4];
         uint64x2_t ym0 = vld1q_u64(q.yminusx.data() + 0), ym1 = vld1q_u64(q.yminusx.data() + 2);
-        std::uint64_t ym4 = q.yminusx[4];
         uint64x2_t xy0 = vld1q_u64(q.xy2d.data() + 0), xy1 = vld1q_u64(q.xy2d.data() + 2);
-        std::uint64_t xy4 = q.xy2d[4];
-        for (std::size_t j = 0; j < 8; ++j) {
-            const std::uint64_t m64 = hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1)));
-            const uint64x2_t mv = vdupq_n_u64(m64);
+        for (std::size_t j = 0; j < 16; ++j) {
+            const uint64x2_t mv = vdupq_n_u64(hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1))));
             const GePrecomp& e = tbl.win[pos][j];
             yp0 = vbslq_u64(mv, vld1q_u64(e.yplusx.data() + 0), yp0);
             yp1 = vbslq_u64(mv, vld1q_u64(e.yplusx.data() + 2), yp1);
-            yp4 = (e.yplusx[4] & m64) | (yp4 & ~m64);
             ym0 = vbslq_u64(mv, vld1q_u64(e.yminusx.data() + 0), ym0);
             ym1 = vbslq_u64(mv, vld1q_u64(e.yminusx.data() + 2), ym1);
-            ym4 = (e.yminusx[4] & m64) | (ym4 & ~m64);
             xy0 = vbslq_u64(mv, vld1q_u64(e.xy2d.data() + 0), xy0);
             xy1 = vbslq_u64(mv, vld1q_u64(e.xy2d.data() + 2), xy1);
-            xy4 = (e.xy2d[4] & m64) | (xy4 & ~m64);
         }
-        vst1q_u64(q.yplusx.data() + 0, yp0); vst1q_u64(q.yplusx.data() + 2, yp1); q.yplusx[4] = yp4;
-        vst1q_u64(q.yminusx.data() + 0, ym0); vst1q_u64(q.yminusx.data() + 2, ym1); q.yminusx[4] = ym4;
-        vst1q_u64(q.xy2d.data() + 0, xy0); vst1q_u64(q.xy2d.data() + 2, xy1); q.xy2d[4] = xy4;
+        vst1q_u64(q.yplusx.data() + 0, yp0); vst1q_u64(q.yplusx.data() + 2, yp1);
+        vst1q_u64(q.yminusx.data() + 0, ym0); vst1q_u64(q.yminusx.data() + 2, ym1);
+        vst1q_u64(q.xy2d.data() + 0, xy0); vst1q_u64(q.xy2d.data() + 2, xy1);
 #elif defined(__x86_64__) || defined(_M_X64)
         __m128i yp0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yplusx.data() + 0));
         __m128i yp1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yplusx.data() + 2));
-        std::uint64_t yp4 = q.yplusx[4];
         __m128i ym0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yminusx.data() + 0));
         __m128i ym1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yminusx.data() + 2));
-        std::uint64_t ym4 = q.yminusx[4];
         __m128i xy0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.xy2d.data() + 0));
         __m128i xy1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.xy2d.data() + 2));
-        std::uint64_t xy4 = q.xy2d[4];
-        for (std::size_t j = 0; j < 8; ++j) {
+        for (std::size_t j = 0; j < 16; ++j) {
             const std::uint64_t m64 = hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1)));
             const __m128i mv = _mm_set1_epi64x(static_cast<std::int64_t>(m64));
             const GePrecomp& e = tbl.win[pos][j];
@@ -6413,23 +6690,17 @@ struct Ed25519BaseTable {
                 return _mm_or_si128(_mm_and_si128(mv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(src))), _mm_andnot_si128(mv, cur));
             };
             yp0 = sel128(yp0, e.yplusx.data() + 0); yp1 = sel128(yp1, e.yplusx.data() + 2);
-            yp4 = (e.yplusx[4] & m64) | (yp4 & ~m64);
             ym0 = sel128(ym0, e.yminusx.data() + 0); ym1 = sel128(ym1, e.yminusx.data() + 2);
-            ym4 = (e.yminusx[4] & m64) | (ym4 & ~m64);
             xy0 = sel128(xy0, e.xy2d.data() + 0); xy1 = sel128(xy1, e.xy2d.data() + 2);
-            xy4 = (e.xy2d[4] & m64) | (xy4 & ~m64);
         }
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yplusx.data() + 0), yp0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yplusx.data() + 2), yp1);
-        q.yplusx[4] = yp4;
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yminusx.data() + 0), ym0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yminusx.data() + 2), ym1);
-        q.yminusx[4] = ym4;
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q.xy2d.data() + 0), xy0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(q.xy2d.data() + 2), xy1);
-        q.xy2d[4] = xy4;
 #else
-        for (std::size_t j = 0; j < 8; ++j) {
+        for (std::size_t j = 0; j < 16; ++j) {
             const std::uint64_t eq = (abs_b == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
             fe_cmov(q.yplusx, tbl.win[pos][j].yplusx, eq);
             fe_cmov(q.yminusx, tbl.win[pos][j].yminusx, eq);
@@ -6445,32 +6716,43 @@ struct Ed25519BaseTable {
 
     GeP3 h{kFeZero, kFeOne, kFeOne, kFeZero};
     GeP1P1 r{};
-    for (std::size_t i = 1; i < 64; i += 2) {
-        const GePrecomp q = select_ct(i >> 1, e[i]);
+    std::uint32_t carry = 0;
+    for (std::size_t w = 0; w < 51; ++w) {
+        const std::size_t bit = w * 5;
+        const std::size_t wi = bit >> 6;
+        const std::size_t bi = bit & 63u;
+        std::uint64_t raw = sw[wi] >> bi;
+        if (bi > 59 && wi + 1 < 4) raw |= sw[wi + 1] << (64u - bi);
+        const std::uint32_t val = static_cast<std::uint32_t>(raw & 31ULL) + carry;
+        const std::uint32_t neg = (val > 16u) ? 1u : 0u;
+        carry = neg;
+        const std::uint32_t abs_d = neg ? (32u - val) : val;
+        const GePrecomp q = select_ct(w, abs_d, neg);
         ge_madd(r, h, q);
         ge_p1p1_to_p3(h, r);
     }
-    GeP2 p2{h.X, h.Y, h.Z};
-    ge_p2_dbl(r, p2); ge_p1p1_to_p2(p2, r);
-    ge_p2_dbl(r, p2); ge_p1p1_to_p2(p2, r);
-    ge_p2_dbl(r, p2); ge_p1p1_to_p2(p2, r);
-    ge_p2_dbl(r, p2); ge_p1p1_to_p3(h, r);
-    for (std::size_t i = 0; i < 64; i += 2) {
-        const GePrecomp q = select_ct(i >> 1, e[i]);
-        ge_madd(r, h, q);
-        ge_p1p1_to_p3(h, r);
-    }
+    GePrecomp q_top{kFeOne, kFeOne, kFeZero};
+    fe_cmov(q_top.yplusx, tbl.top_carry.yplusx, carry);
+    fe_cmov(q_top.yminusx, tbl.top_carry.yminusx, carry);
+    fe_cmov(q_top.xy2d, tbl.top_carry.xy2d, carry);
+    ge_madd(r, h, q_top);
+    ge_p1p1_to_p3(h, r);
     return h;
 }
 
-[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point_with_zinv(const GeP3& P, const Fe25519& z_inv) noexcept {
+[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_xy_with_zinv(
+    const Fe25519& X, const Fe25519& Y, const Fe25519& z_inv) noexcept {
     Fe25519 x{}, y{};
-    fe_mul(x, P.X, z_inv);
-    fe_mul(y, P.Y, z_inv);
+    fe_mul(x, X, z_inv);
+    fe_mul(y, Y, z_inv);
     auto out = fe_to_bytes(y);
     const auto xb = fe_to_bytes(x);
     out[31] |= static_cast<std::uint8_t>((xb[0] & 1u) << 7);
     return out;
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point_with_zinv(const GeP3& P, const Fe25519& z_inv) noexcept {
+    return ed_encode_xy_with_zinv(P.X, P.Y, z_inv);
 }
 
 [[nodiscard]] inline std::array<std::uint8_t, 32> ed_encode_point(const GeP3& P) noexcept {
@@ -6485,8 +6767,6 @@ struct Ed25519BaseTable {
     std::memcpy(y_le.data(), enc.data(), 32);
     const bool x_sign = (y_le[31] & 0x80u) != 0;
     y_le[31] &= 0x7Fu;
-    constexpr U256 kP25519 = {
-        0xffffffffffffffedULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL, 0x7fffffffffffffffULL};
     if (u256_cmp(u256_from_le(y_le), kP25519) >= 0) return std::nullopt;
 
     const Fe25519 y = fe_from_bytes(y_le);
@@ -6564,7 +6844,7 @@ struct Ed25519BaseTable {
     }
 
     std::array<std::int8_t, 257> nafs{}, nafk{};
-    u256_wnaf<7>(s, nafs);
+    u256_wnaf<8>(s, nafs);
     u256_wnaf<5>(k, nafk);
     int top = 256;
     while (top >= 0 && nafs[static_cast<std::size_t>(top)] == 0 && nafk[static_cast<std::size_t>(top)] == 0) --top;
@@ -6659,8 +6939,7 @@ bool ed25519_verify(
     if (u256_cmp(S, kEdL) >= 0) return false;
 
     const auto A = ed_decode_point(public_key);
-    const auto R = ed_decode_point(std::span<const std::uint8_t, 32>(signature.data(), 32));
-    if (!A || !R) return false;
+    if (!A) return false;
 
     Sha512 kh;
     kh.update(signature.subspan(0, 32));
@@ -6668,22 +6947,18 @@ bool ed25519_verify(
     kh.update(message);
     const U256 k = ed_sc_reduce_512(kh.finalize());
 
-    // Zero-inversion projective check: P = S*B - k*A equals R (where R.Z == 1) iff P.X == R.X * P.Z && P.Y == R.Y * P.Z
+    // RFC 8032 §5.1.7 canonical verification without decoding R (saves full 254-sqr fe_pow22523!):
+    // Compute P = S*B - k*A, encode P via fast public-input SafeGCD inversion, compare against R bytes.
     const GeP2 P = ed_double_scalarmult_sub_vartime(S, k, *A);
-    Fe25519 rx_pz{}, ry_pz{}, dx{}, dy{};
-    fe_mul(rx_pz, R->X, P.Z);
-    fe_mul(ry_pz, R->Y, P.Z);
-    fe_sub(dx, P.X, rx_pz);
-    fe_sub(dy, P.Y, ry_pz);
-    const auto dxb = fe_to_bytes(dx);
-    const auto dyb = fe_to_bytes(dy);
-    std::uint8_t diff = 0;
-    for (std::size_t i = 0; i < 32; ++i) diff |= static_cast<std::uint8_t>(dxb[i] | dyb[i]);
-    return diff == 0;
+    const U256 pz_canon = fe_to_u256_canon(P.Z);
+    if (u256_is_zero(pz_canon)) return false;
+    const U256 z_inv = u256_inv_mod_safegcd_vartime(pz_canon, kS62P25519, kInv62P25519, U256{1, 0, 0, 0});
+    const auto P_enc = ed_encode_xy_with_zinv(P.X, P.Y, z_inv);
+    return std::memcmp(P_enc.data(), signature.data(), 32) == 0;
 }
 
 // ============================================================================
-// Constant-Time X25519 (RFC 7748, radix-2^51 Montgomery ladder) & P-256 ECDHE
+// Constant-Time X25519 (RFC 7748, radix-2^64 Montgomery ladder) & P-256 ECDHE
 // ============================================================================
 namespace {
 
@@ -6697,10 +6972,10 @@ std::array<std::uint8_t, 32> x25519_scalarmult(
     k[31] |= 64u;
 
     const Fe25519 x1 = fe_from_bytes(u_in);
-    Fe25519 x2{1, 0, 0, 0, 0};
-    Fe25519 z2{0, 0, 0, 0, 0};
+    Fe25519 x2 = kFeOne;
+    Fe25519 z2 = kFeZero;
     Fe25519 x3 = x1;
-    Fe25519 z3{1, 0, 0, 0, 0};
+    Fe25519 z3 = kFeOne;
 
     std::uint64_t swap = 0;
     Fe25519 a{}, aa{}, b{}, bb{}, e{}, c{}, d{}, da{}, cb{}, t0{}, t1{};

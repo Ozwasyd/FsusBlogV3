@@ -408,7 +408,8 @@ L_kem_intt_l6_in:
     subs    w11, w11, #1
     b.ne    L_kem_intt_l6_blk
 
-    // Layer len = 128 + final Montgomery scale by f = inv_zetas[127] (1441)
+    // Layer len = 128 fused with final Montgomery scale by f = inv_zetas[127] (1441)
+    // inv_zetas[126] = mont_reduce(zetas[1] * f), eliminating 128 Mont muls per InvNTT!
     ldr     h12, [x1, #252]
     ldr     h13, [x2, #252]
     ldr     h14, [x1, #254]
@@ -419,24 +420,27 @@ L_kem_intt_l6_in:
 L_kem_intt_l7:
     ld1     {v0.8h, v1.8h}, [x3]
     ld1     {v2.8h, v3.8h}, [x4]
-    GS_BFLY2 v0, v2, v1, v3, v12, v13, 0, 0
-    // Pipelined 4-way final scale by f (v14/v15)
-    mul     v24.8h, v0.8h, v15.h[0]
-    mul     v20.8h, v1.8h, v15.h[0]
-    mul     v16.8h, v2.8h, v15.h[0]
-    mul     v18.8h, v3.8h, v15.h[0]
-    sqdmulh v25.8h, v0.8h, v14.h[0]
-    sqdmulh v21.8h, v1.8h, v14.h[0]
-    sqdmulh v17.8h, v2.8h, v14.h[0]
-    sqdmulh v19.8h, v3.8h, v14.h[0]
-    sqdmulh v26.8h, v24.8h, v30.8h
-    sqdmulh v22.8h, v20.8h, v30.8h
-    sqdmulh v24.8h, v16.8h, v30.8h
-    sqdmulh v20.8h, v18.8h, v30.8h
-    shsub   v0.8h,  v25.8h, v26.8h
-    shsub   v1.8h,  v21.8h, v22.8h
-    shsub   v2.8h,  v17.8h, v24.8h
-    shsub   v3.8h,  v19.8h, v20.8h
+    sub     v16.8h, v2.8h, v0.8h
+    sub     v18.8h, v3.8h, v1.8h
+    add     v0.8h,  v0.8h, v2.8h
+    add     v1.8h,  v1.8h, v3.8h
+    // Pipelined 4-way fused final scale: (u+v)*f and (v-u)*f_z1
+    mul     v24.8h, v0.8h,  v15.h[0]
+    mul     v20.8h, v1.8h,  v15.h[0]
+    mul     v26.8h, v16.8h, v13.h[0]
+    mul     v22.8h, v18.8h, v13.h[0]
+    sqdmulh v25.8h, v0.8h,  v14.h[0]
+    sqdmulh v21.8h, v1.8h,  v14.h[0]
+    sqdmulh v17.8h, v16.8h, v12.h[0]
+    sqdmulh v19.8h, v18.8h, v12.h[0]
+    sqdmulh v24.8h, v24.8h, v30.8h
+    sqdmulh v20.8h, v20.8h, v30.8h
+    sqdmulh v26.8h, v26.8h, v30.8h
+    sqdmulh v22.8h, v22.8h, v30.8h
+    shsub   v0.8h,  v25.8h, v24.8h
+    shsub   v1.8h,  v21.8h, v20.8h
+    shsub   v2.8h,  v17.8h, v26.8h
+    shsub   v3.8h,  v19.8h, v22.8h
     st1     {v0.8h, v1.8h}, [x3], #32
     st1     {v2.8h, v3.8h}, [x4], #32
     subs    w5, w5, #1
