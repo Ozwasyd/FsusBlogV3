@@ -2268,7 +2268,10 @@ std::size_t udp_send_batch(
 }
 
 #if defined(__linux__)
-std::size_t udp_send_segmented_batch(
+// Only UdpSendBatch can guarantee that all the datagrams are consecutive
+// subranges of the same allocation.
+template<bool Packed>
+static std::size_t udp_send_segmented_impl(
     int fd,
     std::span<const UdpTxDatagram> datagrams,
     bool& would_block) noexcept {
@@ -2310,8 +2313,10 @@ std::size_t udp_send_segmented_batch(
             std::array<mmsghdr, MaxBatch> msgs;
             std::array<iovec, MaxBatch> iovs;
             std::array<sockaddr_storage, MaxBatch> addrs;
-            for (std::size_t i = 0; i < datagrams.size(); ++i) {
-                iovs[i] = {const_cast<std::uint8_t*>(datagrams[i].data), datagrams[i].size};
+            if constexpr (!Packed) {
+                for (std::size_t i = 0; i < datagrams.size(); ++i) {
+                    iovs[i] = {const_cast<std::uint8_t*>(datagrams[i].data), datagrams[i].size};
+                }
             }
             for (std::size_t i = 0, first = 0; i < group_count; ++i) {
                 const auto& packet = datagrams[first];
@@ -2320,9 +2325,17 @@ std::size_t udp_send_segmented_batch(
                 auto& header = msg.msg_hdr;
                 header.msg_name = &addrs[i];
                 header.msg_namelen = udp_endpoint_to_sockaddr(packet.peer, addrs[i]);
-                header.msg_iov = iovs.data() + first;
-                header.msg_iovlen = original_ends[i] - first;
-                if (header.msg_iovlen > 1) {
+                const auto count = original_ends[i] - first;
+                if constexpr (Packed) {
+                    const auto bytes = (count - 1) * packet.size + datagrams[original_ends[i] - 1].size;
+                    iovs[i] = {const_cast<std::uint8_t*>(packet.data), bytes};
+                    header.msg_iov = &iovs[i];
+                    header.msg_iovlen = 1;
+                } else {
+                    header.msg_iov = iovs.data() + first;
+                    header.msg_iovlen = count;
+                }
+                if (count > 1) {
                     auto& storage = controls[i].storage;
                     std::memset(storage, 0, sizeof(storage));
                     header.msg_control = storage;
@@ -2347,7 +2360,7 @@ std::size_t udp_send_segmented_batch(
                 const int error = errno;
                 const bool blocked = error == EAGAIN || error == EWOULDBLOCK;
                 // Only retry errors that can reject the whole first group before acceptance.
-                if (msgs.front().msg_hdr.msg_iovlen > 1 &&
+                if (original_ends[0] > 1 &&
                     (blocked || error == EINVAL || error == EMSGSIZE || error == ENOMEM ||
                      error == ENOPROTOOPT || error == EOPNOTSUPP || error == EIO)) {
                     return udp_send_batch(fd, datagrams, would_block);
@@ -2358,7 +2371,7 @@ std::size_t udp_send_segmented_batch(
 
             const auto sent_groups = static_cast<std::size_t>(sent);
             const std::size_t accepted = sent_groups == 0 ? 0 : original_ends[sent_groups - 1];
-            if (sent_groups == group_count || msgs[sent_groups].msg_hdr.msg_iovlen == 1) {
+            if (sent_groups == group_count || original_ends[sent_groups] == accepted + 1) {
                 return accepted;
             }
 
@@ -2372,7 +2385,24 @@ std::size_t udp_send_segmented_batch(
 #endif
     return udp_send_batch(fd, datagrams, would_block);
 }
+
+std::size_t udp_send_segmented_batch(
+    int fd,
+    std::span<const UdpTxDatagram> datagrams,
+    bool& would_block) noexcept {
+    return udp_send_segmented_impl<false>(fd, datagrams, would_block);
+}
 #endif
+
+std::size_t UdpSendBatch::send(int fd) noexcept {
+    return drain([fd](std::span<const UdpTxDatagram> packets, bool& would_block) noexcept -> std::size_t {
+#if defined(__linux__)
+        return udp_send_segmented_impl<true>(fd, packets, would_block);
+#else
+        return udp_send_batch(fd, packets, would_block);
+#endif
+    });
+}
 
 SubprocessResult run_subprocess(
     std::string_view executable,

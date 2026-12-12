@@ -422,6 +422,70 @@ struct UdpTxDatagram {
     bool& would_block) noexcept;
 #endif
 
+// A batch holds the ciphertext between commit and socket submission. The caller
+// supplies a contiguous arena with room for 64 maximum-size packets and must
+// keep it stable. Previously accepted packets are never submitted twice.
+class UdpSendBatch {
+public:
+    static constexpr std::size_t Capacity = 64;
+    explicit UdpSendBatch(std::span<std::uint8_t> storage) noexcept
+        : storage_(storage), packet_limit_(storage.size() / Capacity) {}
+    UdpSendBatch(const UdpSendBatch&) = delete;
+    UdpSendBatch& operator=(const UdpSendBatch&) = delete;
+
+    [[nodiscard]] bool full() const noexcept { return end_ == Capacity; }
+    [[nodiscard]] bool blocked() const noexcept { return blocked_; }
+    [[nodiscard]] std::size_t pending() const noexcept { return end_ - first_; }
+
+    [[nodiscard]] std::span<std::uint8_t> acquire() noexcept {
+        if (full() || blocked_) return {};
+        return storage_.subspan(used_, packet_limit_);
+    }
+    [[nodiscard]] bool commit(std::size_t n, const UdpEndpoint& peer) noexcept {
+        if (full() || blocked_ || !packet_limit_ || n > packet_limit_) return false;
+        packets_[end_++] = {storage_.data() + used_, n, peer};
+        used_ += n;
+        return true;
+    }
+    void clear() noexcept {
+        first_ = end_ = used_ = 0;
+        blocked_ = false;
+    }
+
+    // Submit returns the length of the accepted prefix. It may also set
+    // would_block to suspend the batch at the first unaccepted datagram.
+    // sendmmsg can report a short prefix without reporting the error on the
+    // next entry. Retry just the suffix. Skip a failed destination on a hard
+    // error so it cannot discard unrelated peers. Bound each pass to 64 calls.
+    template<class Submit>
+    [[nodiscard]] std::size_t drain(Submit&& submit) noexcept {
+        std::size_t accepted = 0;
+        while (first_ < end_) {
+            bool would_block = false;
+            const auto queue = std::span<const UdpTxDatagram>(packets_).subspan(first_, pending());
+            const std::size_t sent = submit(queue, would_block);
+            if (sent > queue.size()) break;
+            accepted += sent;
+            first_ += sent;
+            if (first_ < end_ && would_block) {
+                blocked_ = true;
+                return accepted;
+            }
+            if (!sent) ++first_;
+        }
+        clear();
+        return accepted;
+    }
+    [[nodiscard]] std::size_t send(int fd) noexcept;
+
+private:
+    std::array<UdpTxDatagram, Capacity> packets_;
+    std::span<std::uint8_t> storage_;
+    std::size_t packet_limit_;
+    std::size_t first_ = 0, end_ = 0, used_ = 0;
+    bool blocked_ = false;
+};
+
 // Subprocess execution with stdin/stdout capture and hard wall-clock timeout (for PDF toolchain & PluginWorker)
 struct SubprocessResult {
     int exit_code = -1;
