@@ -80,6 +80,19 @@ void test_p256_rfc6979_vectors() {
 }
 
 void test_aes_counter_batches() {
+    // Exercise the software GHASH/POLYVAL product even on hardware builds.
+    const auto product = [](std::uint64_t a, std::uint64_t b) {
+        crypto::detail::Polynomial128 expected = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            if ((a >> i) & 1u) expected ^= static_cast<crypto::detail::Polynomial128>(b) << i;
+        }
+        check(crypto::detail::clmul64_soft(a, b) == expected, "Carry-less multiplication over GF(2)");
+    };
+    for (unsigned i = 0; i < 64; ++i)
+        for (unsigned j = 0; j < 64; ++j) product(1ULL << i, 1ULL << j);
+    for (auto a : {~0ULL, 0x1111111111111111ULL, 0x5555555555555555ULL, 0xf0f0f0f0f0f0f0f0ULL})
+        for (auto b : {~0ULL, 0x1111111111111111ULL, 0xaaaaaaaaaaaaaaaaULL, 0x0101010101010101ULL}) product(a, b);
+
     // NIST SP 800-38A F.1.1 and F.1.5. Exercise every in-place prefix.
     const auto plain = from_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
                                 "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710").value();

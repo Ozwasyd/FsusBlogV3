@@ -2739,7 +2739,7 @@ struct AesFallbackView {
 
 #undef FSUS_X86_AES_ROUNDS
 
-__extension__ using GhashWide = unsigned __int128;
+using GhashWide = detail::Polynomial128;
 
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
 inline GhashWide clmul64(std::uint64_t x, std::uint64_t y) noexcept {
@@ -2748,29 +2748,8 @@ inline GhashWide clmul64(std::uint64_t x, std::uint64_t y) noexcept {
     return std::bit_cast<GhashWide>(_mm_clmulepi64_si128(a, b, 0));
 }
 #else
-// Software carry-less product on 64-bit targets. A residue class has
-// one coefficient every four bits. Omit one nibble from x so at most
-// fifteen partial products can meet in any digit of an integer product.
-// Mask off the parity bits before adding the omitted terms over GF(2).
 inline GhashWide clmul64(std::uint64_t x, std::uint64_t y) noexcept {
-    constexpr std::uint64_t stripe = 0x1111111111111111ULL;
-    constexpr auto wide = static_cast<GhashWide>(stripe) | (static_cast<GhashWide>(stripe) << 64);
-    GhashWide result = 0;
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto mask = sec::ct_barrier_u64(0ULL - ((x >> i) & 1));
-        result ^= static_cast<GhashWide>(mask & y) << i;
-    }
-    x &= ~std::uint64_t{15};
-    for (unsigned i = 0; i < 4; ++i) {
-        GhashWide products = 0;
-        for (unsigned j = 0; j < 4; ++j) {
-            const auto a = x & (stripe << j);
-            const auto b = y & (stripe << ((i + 4 - j) & 3));
-            products ^= static_cast<GhashWide>(a) * b;
-        }
-        result ^= products & (wide << i);
-    }
-    return result;
+    return detail::clmul64_soft(x, y);
 }
 #endif
 

@@ -316,6 +316,33 @@ void test_pqc_secure_mem_drbg_and_envelope_v3() {
     t.join();
     check(!sec::ct_equal(r_main, r_bg), "Per-thread CTR_DRBG produces distinct outputs");
 
+    // SHA-256 over ciphertext || tag for every length through 511.
+    // Cross-checked with OpenSSL AES-256-GCM-SIV, including AAD and block tails.
+    {
+        std::array<std::uint8_t, 32> key{};
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 73 + 21);
+        pqc::Aes256GcmSivContext context;
+        context.init(key);
+        crypto::Sha256 digest;
+        std::array<std::uint8_t, 12> iv{};
+        std::array<std::uint8_t, 16> tag{};
+        std::array<std::uint8_t, 256> header{};
+        std::array<std::uint8_t, 511> bytes{};
+        for (std::uint32_t n = 0; n < 512; ++n) {
+            write_u32_be(iv.data() + 8, n);
+            auto message = std::span(bytes).first(n);
+            auto auth = std::span(header).first(n * 13 % 257);
+            for (std::size_t i = 0; i < n; ++i) message[i] = static_cast<std::uint8_t>(17 * i + i / 17 + n);
+            for (std::size_t i = 0; i < auth.size(); ++i) auth[i] = static_cast<std::uint8_t>(43 * i + 9 + n / 3);
+            context.seal(iv, auth, message, message.data(), tag);
+            digest.update(message);
+            digest.update(tag);
+        }
+        context.wipe();
+        check(to_lower_hex(digest.finalize()) == "95d01ff966b2e57904dbf72ebb836031783595a8532bce594c7258342bb4a9c7",
+              "AES-256-GCM-SIV in-place ciphertext and tag matrix");
+    }
+
     // AES-256-GCM-SIV multi-size & misuse resistance
     std::array<std::uint8_t, 32> siv_key{};
     drbg::fill_random(siv_key);
@@ -342,6 +369,8 @@ void test_pqc_secure_mem_drbg_and_envelope_v3() {
         for (auto b : out) if (b != 0) all_zero = false;
         check(all_zero, "AES-256-GCM-SIV zeroes dst_plaintext on auth failure");
     }
+
+    siv.wipe();
 
     // Layered EnvelopeV3 seal/open + KEK rotation + tamper rejection
     std::array<std::uint8_t, 32> kek_v1{}, kek_v2{};

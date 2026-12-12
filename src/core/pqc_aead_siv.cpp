@@ -95,36 +95,29 @@ inline __m128i polyval_mul_pclmul(__m128i a, __m128i b) noexcept {
 #else
 
 void polyval_mul_scalar(std::uint8_t s[16], const std::uint8_t h[16]) noexcept {
-    // Constant-time GF(2^128) POLYVAL dot(s, h) = s * h * x^-128 mod (x^128+x^127+x^126+x^121+1)
-    auto clmul64 = [](std::uint64_t a, std::uint64_t b, std::uint64_t& out_lo, std::uint64_t& out_hi) noexcept {
-        std::uint64_t lo = 0, hi = 0;
-        for (int i = 0; i < 64; ++i) {
-            const std::uint64_t mask = 0ULL - ((b >> i) & 1ULL);
-            lo ^= (a << i) & mask;
-            if (i > 0) hi ^= (a >> (64 - i)) & mask;
-        }
-        out_lo = lo;
-        out_hi = hi;
+    // RFC 8452 section 3. POLYVAL uses little-endian coefficients.
+    using crypto::detail::clmul64_soft;
+    using crypto::detail::Polynomial128;
+    const auto a0 = read_u64_le(s), a1 = read_u64_le(s + 8);
+    const auto b0 = read_u64_le(h), b1 = read_u64_le(h + 8);
+    const auto a = clmul64_soft(a0, b0);
+    const auto b = clmul64_soft(a1, b1);
+    const auto mid = clmul64_soft(a0 ^ a1, b0 ^ b1) ^ a ^ b;
+    const auto lo = a ^ (mid << 64);
+    const auto hi = b ^ (mid >> 64);
+
+    // Two Montgomery steps divide by x^128 in the field. The fixed
+    // multiplier 0xc200000000000000 is x^63 + x^62 + x^57.
+    const auto fold = [](std::uint64_t v) {
+        const auto wide = static_cast<Polynomial128>(v);
+        return (wide << 63) ^ (wide << 62) ^ (wide << 57);
     };
-    const std::uint64_t a0 = read_u64_le(s), a1 = read_u64_le(s + 8);
-    const std::uint64_t b0 = read_u64_le(h), b1 = read_u64_le(h + 8);
-    std::uint64_t lo0, lo1, hi0, hi1, m0, m1;
-    clmul64(a0, b0, lo0, lo1);
-    clmul64(a1, b1, hi0, hi1);
-    clmul64(a0 ^ a1, b0 ^ b1, m0, m1);
-    m0 ^= lo0 ^ hi0;
-    m1 ^= lo1 ^ hi1;
-    std::uint64_t c0 = lo0, c1 = lo1 ^ m0, c2 = m1 ^ hi0, c3 = hi1;
-    constexpr std::uint64_t kQ = 0xC200000000000000ULL;
-    std::uint64_t t0, t1;
-    clmul64(c0, kQ, t0, t1);
-    c1 ^= t0;
-    c2 ^= t1 ^ c0;
-    clmul64(c1, kQ, t0, t1);
-    c2 ^= t0;
-    c3 ^= t1 ^ c1;
-    write_u64_le(s, c2);
-    write_u64_le(s + 8, c3);
+    const auto c0 = static_cast<std::uint64_t>(lo);
+    const auto step = fold(c0);
+    const auto c1 = static_cast<std::uint64_t>((lo >> 64) ^ step);
+    const auto result = hi ^ c0 ^ (step >> 64) ^ fold(c1) ^ (static_cast<Polynomial128>(c1) << 64);
+    write_u64_le(s, static_cast<std::uint64_t>(result));
+    write_u64_le(s + 8, static_cast<std::uint64_t>(result >> 64));
 }
 
 #endif
@@ -141,9 +134,8 @@ struct PolyvalState {
         powers_ready = false;
     }
 
-    void ensure_powers8() noexcept {
-        if (powers_ready) return;
-        powers_ready = true;
+    bool ensure_powers8() noexcept {
+        if (powers_ready) return true;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
         uint8x16_t h1 = vld1q_u8(h[0].data());
         uint8x16_t h2 = polyval_mul_neon(h1, h1);
@@ -177,11 +169,12 @@ struct PolyvalState {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(h[6].data()), h7);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(h[7].data()), h8);
 #else
-        for (int i = 1; i < 8; ++i) {
-            std::memcpy(h[i].data(), h[i - 1].data(), 16);
-            polyval_mul_scalar(h[i].data(), h[0].data());
-        }
+        // The serial reduction only consumes H. Skip the stitched
+        // operation and the seven unused powers when it is unavailable.
+        return false;
 #endif
+        powers_ready = true;
+        return true;
     }
 
     void update_block(const std::uint8_t blk[16]) noexcept {
@@ -418,8 +411,7 @@ bool Aes256GcmSivContext::open(
     pv.update_padded(aad);
     if (!ciphertext.empty()) {
         bool stitched_done = false;
-        if (ciphertext.size() >= 128) {
-            pv.ensure_powers8();
+        if (ciphertext.size() >= 128 && pv.ensure_powers8()) {
             stitched_done = enc_aes.xor_ctr_le32_polyval(
                 init_ctr,
                 ciphertext.data(),
