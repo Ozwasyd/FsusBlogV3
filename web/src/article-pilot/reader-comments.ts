@@ -63,6 +63,7 @@ export function startReaderComments({ coordinate, section, locale, session, init
   const { id, publication } = coordinate
   let next: string | null = null
   let page: AbortController | undefined
+  let pendingFragment: string | undefined
   let failed = false
   let writeEnabled = false
   let editorSpeculationAllowed = false
@@ -446,6 +447,9 @@ export function startReaderComments({ coordinate, section, locale, session, init
     const request = page = new AbortController()
     const active = AbortSignal.any([request.signal, signal])
     const target = parseTarget()
+    // The initial root read also serves a jump to the comments heading.
+    // Cursor pages never satisfy a request for the start of the list.
+    pendingFragment = follow ? undefined : target ? location.hash : '#article-comments-title'
     if (!follow) {
       writeEnabled = false
       write.hidden = true
@@ -490,6 +494,7 @@ export function startReaderComments({ coordinate, section, locale, session, init
     } finally {
       if (!active.aborted) {
         page = undefined
+        pendingFragment = undefined
         paging.hidden = !failed && !next
         paging.textContent = text(failed ? 'comment.retry' : 'comment.more')
         mounted?.setWriteEnabled(writeEnabled)
@@ -521,7 +526,7 @@ export function startReaderComments({ coordinate, section, locale, session, init
   window.addEventListener('hashchange', () => {
     if (parseTarget() || location.hash === '#article-comments-title') {
       mounted?.clearReply()
-      void load(false)
+      if (location.hash !== pendingFragment) void load(false)
     }
   }, { signal })
   signal.addEventListener('abort', () => {
