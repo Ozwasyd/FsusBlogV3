@@ -487,7 +487,14 @@ async function verify() {
   const read = await context(viewport, colorScheme, mobile)
   const page = await read.newPage()
   const trace = observe(page)
-  await page.route(`${job.origin}${job.metadata.listing}`, route => route.abort(), { times: 1 })
+  // Keep interception active throughout this verification page. Removing the last one-shot
+  // handler can switch Chromium's Fetch domain and HTTP cache while other requests are in flight.
+  let failFirstListing = true
+  await page.route(`${job.origin}${job.metadata.listing}`, route => {
+    if (!failFirstListing) return route.continue()
+    failFirstListing = false
+    return route.abort()
+  })
   const proof = page.waitForResponse(response => response.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
   const authority = page.waitForResponse(response => new URL(response.url()).pathname === authorityPath)
   await initial(page)
