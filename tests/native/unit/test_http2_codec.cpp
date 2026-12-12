@@ -837,6 +837,39 @@ void test_http2_protocol_hardening() {
         check(prefix.data() == original && prefix == "prefix",
               "Reused HTTP/1 storage publishes only the current upload prefix");
 
+        constexpr std::size_t window = 64 * 1024;
+        std::string boundary(window, 'X');
+        const auto* window_storage = boundary.data();
+        owned.adopt(std::move(boundary));
+        owned.recycle_request();
+        std::string small("now");
+        http::OwnedBody::grow_input(small, 4096, 16384);
+        require(small.data() != window_storage && small == "now", "Small prefixes keep their allocation budget");
+        http::OwnedBody::grow_input(small, window, window);
+        check(small.data() == window_storage && small == "now", "Reuse a wiped 64 KiB HTTP/1 upload");
+
+        constexpr std::size_t prefix_size = 256 * 1024, full_upload = 1024 * 1024;
+        http::Http1UploadSlot slot;
+        std::string first(prefix_size - 1, 'f'), second(prefix_size, 's');
+        require(!slot.try_take(1, second, full_upload), "An empty upload slot does not preallocate");
+        std::string warm(full_upload, 'x');
+        const auto* warm_storage = warm.data();
+        owned.adopt(std::move(warm));
+        owned.recycle_request();
+        require(!slot.try_take(1, first, full_upload) && !slot.try_take(1, second, full_upload / 2) &&
+                !slot.try_take(1, second, full_upload * 2), "Require actual input and a matching final capacity");
+        first.push_back('f');
+        require(slot.try_take(1, first, full_upload) && first.data() == warm_storage && first == std::string(prefix_size, 'f'),
+                "Move the prefix into existing storage without publishing stale bytes");
+        owned.adopt(std::string(full_upload, 'y'));
+        owned.recycle_request();
+        slot.release(2);
+        require(!slot.try_take(2, second, full_upload), "Another descriptor cannot release or duplicate an active slot");
+        slot.release(1);
+        require(slot.try_take(2, second, full_upload) && second == std::string(prefix_size, 's'),
+                "Completion or close allows the next descriptor to use the slot");
+        slot.release(2);
+
         constexpr auto cap = http::kMaxHttpBodyBytes;
         std::size_t previous = 0;
         unsigned changes = 0;

@@ -171,6 +171,100 @@ void test_http1_tls_file_pipeline() {
     server.stop();
 }
 
+void test_http1_tls_record_deadline() {
+    using namespace std::chrono_literals;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    std::binary_semaphore entered(0), resume(0);
+    http::Router router;
+    router.add_websocket("/socket", {});
+    router.add(http::Method::Get, "/hold", [&](const http::Request&) {
+        entered.release();
+        if (!resume.try_acquire_for(5s)) return http::Response::text("worker timeout", 500);
+        return http::Response::text("done");
+    });
+    router.add(http::Method::Get, "/ping", [](const http::Request&) {
+        return http::Response::text("done");
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    cfg.work_threads = 1;
+    cfg.header_read_timeout_ms = 250;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    const auto ping = as_bytes("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto reply = [](test::LoopbackTlsClient& conn) {
+        while (conn.plain.empty()) conn.receive();
+        const std::string_view msg(reinterpret_cast<const char*>(conn.plain.data()), conn.plain.size());
+        require(msg.starts_with("HTTP/1.1 200 ") && msg.ends_with("\r\n\r\ndone"), "Complete TLS response");
+        conn.plain.clear();
+    };
+    const auto closed = [](test::LoopbackTlsClient& conn) {
+        while (conn.receive_some()) require(conn.plain.empty(), "No response to a partial request");
+    };
+    test::LoopbackTlsClient idle(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient worker(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient split(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    worker.send(ping);
+    reply(worker);
+    split.send(ping);
+    reply(split);
+
+    // TLS record fragments after protocol selection belong to that protocol.
+    test::LoopbackTlsClient ws(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    constexpr std::array<std::uint8_t, 6> ws_ping{0x89, 0x80, 1, 2, 3, 4};
+    auto finish_ws = ws.begin_record(ws_ping, 3, as_bytes(
+        "GET /socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: https://localhost\r\n\r\n"));
+    while (ws.plain.empty()) ws.receive();
+    require(std::string_view(reinterpret_cast<const char*>(ws.plain.data()), ws.plain.size()).starts_with("HTTP/1.1 101 "),
+            "WebSocket upgrade finished");
+    ws.plain.clear();
+    test::LoopbackTlsClient h2(server.bound_port(), id->cert_chain_der.front(), "h2");
+    std::string preface(http2::ClientPreface);
+    preface.append("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9); // SETTINGS
+    std::array<std::uint8_t, 17> h2_ping{0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    auto finish_h2 = h2.begin_record(h2_ping, 3, as_bytes(preface));
+    while (h2.plain.empty()) h2.receive();
+
+    // The next record cannot be processed until the first request's worker finishes.
+    worker.begin_record(ping, 3, as_bytes("GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    require(entered.try_acquire_for(5s), "Worker started");
+    split.expect_record_timeout(ping);
+    require(server.stats().slow_clients_evicted_total == 1, "Only the incomplete record expires");
+    resume.release();
+    reply(worker);
+
+    finish_ws();
+    while (ws.plain.empty()) ws.receive();
+    require(ws.plain.size() == 2 && ws.plain[0] == 0x8a && ws.plain[1] == 0, "WebSocket PONG after HTTP timeout");
+    finish_h2();
+    h2_ping[4] = 1; // ACK
+    while (std::ranges::search(h2.plain, h2_ping).empty()) {
+        require(h2.plain.size() < 4096, "Bound pending HTTP/2 frames before PING ACK");
+        h2.receive();
+    }
+    h2.send_close_notify();
+
+    // A complete Finished leaves the connection idle. Normal split delivery
+    // still works, and a completed request returns to the keep-alive timeout.
+    auto finish = idle.begin_record(ping, 4);
+    finish();
+    reply(idle);
+    closed(worker);
+    require(server.stats().slow_clients_evicted_total == 2, "Record deadline resumes after worker completion");
+    idle.send(ping);
+    reply(idle);
+    idle.send_close_notify();
+    closed(idle);
+    require(server.stats().slow_clients_evicted_total == 2, "Authenticated close_notify is not a timeout");
+    server.stop();
+}
+
 void test_http1_tls_backpressure() {
     using namespace std::chrono_literals;
     const std::array<std::string_view, 1> names{"localhost"};
@@ -425,7 +519,10 @@ void test_http1_fragmented_body_pipeline() {
         }
         require(result.ends_with("\r\n\r\nnext"), "The next request survives a fragmented TLS upload");
     };
-    for (const auto n : {16383, 16384, 16385, 65535, 65536, 65537, 2 * 1024 * 1024})
+    // Both sides of the reactor turn budget, then a second large
+    // request on a fresh connection to exercise the warmed spare.
+    for (const auto n : {16383, 16384, 16385, 65535, 65536, 65537, 262143, 262144, 262145,
+                         2 * 1024 * 1024, 2 * 1024 * 1024})
         exchange(n, "Origin: https://localhost\r\n", "HTTP/1.1 200 ");
     exchange(65537, "Early-Data: 1\r\n", "HTTP/1.1 425 ");
     exchange(65537, "Origin: https://other.example\r\n", "HTTP/1.1 403 ");
@@ -434,6 +531,151 @@ void test_http1_fragmented_body_pipeline() {
     exchange(65537, "Origin: https://localhost\r\norigin: https://localhost\r\n", "HTTP/1.1 403 ");
     exchange(65537, "Sec-Fetch-Site: same-origin\r\nsec-fetch-site: cross-site\r\n", "HTTP/1.1 403 ");
     secure.stop();
+}
+
+void test_http1_tls_input_lifetime() {
+    using namespace std::chrono_literals;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    std::string payload(65537, '\0');
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i * 19 + i / 313);
+    std::binary_semaphore entered(0), resume(0);
+    http::Router router;
+    constexpr auto record = tls::Tls13TcpServer::kMaxRecordPlaintext;
+    constexpr std::string_view wide_start = "GET /mark/wide HTTP/1.1\r\nHost: localhost\r\nX-Wide: ";
+    constexpr auto fill = record - wide_start.size() - 4;
+    router.add(http::Method::Get, "/mark/{id}", [](const http::Request& req) {
+        if (req.path == "/mark/wide") {
+            const auto field = req.header("X-Wide").value_or("");
+            if (field.empty() || field.size() != (field.front() == 'L' ? fill : fill - 256) ||
+                field.find_first_not_of(field.front()) != field.npos)
+                return http::Response::text("corrupt header", 500);
+            return http::Response::text(std::string(1, field.front()));
+        }
+        if (req.path == "/mark/clean" && (req.headers.size() != 1 || req.header("Cookie") ||
+            req.header("Authorization") || req.header("Content-Length") || !req.body.empty())) {
+            return http::Response::text("stale request", 500);
+        }
+        return http::Response::text(req.path);
+    }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Post, "/work/{id}", [&](const http::Request& req) {
+        const bool first = req.path == "/work/small";
+        if (first) {
+            entered.release();
+            if (!resume.try_acquire_for(5s)) return http::Response::text("worker timeout", 500);
+        }
+        const auto expected = std::string_view(payload).substr(0, first ? 257 : payload.size());
+        if (req.on_reactor_thread || !req.is_https || req.route_param("id") != (first ? "small" : "large") ||
+            req.query_bounded("q", 16) != "a b" || req.cookie("session") != "test" ||
+            req.header("Authorization") != "Bearer loopback-test-value" ||
+            !std::ranges::equal(req.body.bytes(), as_bytes(expected))) {
+            return http::Response::text("corrupt request", 500);
+        }
+        return http::Response::text(req.path);
+    });
+    router.add(http::Method::Get, "/limited", [](const http::Request&) {
+        return http::Response::text("unexpected admission", 500);
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    cfg.work_threads = 1;
+    cfg.query_rate_per_sec = 0;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient peer(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    const auto expect = [](test::LoopbackTlsClient& conn, std::string_view body, int status = 200) {
+        for (;;) {
+            require(conn.plain.size() < 16384, "Bound pending TLS replies");
+            const std::string_view wire(reinterpret_cast<const char*>(conn.plain.data()), conn.plain.size());
+            const auto end = wire.find("\r\n\r\n");
+            if (end != wire.npos && wire.size() >= end + 4 + body.size()) {
+                require(wire.starts_with(std::format("HTTP/1.1 {} ", status)) &&
+                        wire.substr(0, end + 2).contains(std::format("\r\nContent-Length: {}\r\n", body.size())) &&
+                        wire.substr(end + 4).starts_with(body), "Ordered, complete TLS pipeline response");
+                conn.plain.erase(conn.plain.begin(), conn.plain.begin() + end + 4 + body.size());
+                return;
+            }
+            conn.receive();
+        }
+    };
+    for (auto* conn : {&client, &peer}) {
+        conn->send(as_bytes("GET /mark/warm HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        expect(*conn, "/mark/warm");
+    }
+    const auto probe = [&] {
+        peer.send(as_bytes("GET /mark/probe HTTP/1.1\r\nHost: localhost\r\nX-Fill: " +
+                           std::string(2048, 'z') + "\r\n\r\n"));
+        expect(peer, "/mark/probe");
+    };
+    const auto post = [](std::string_view id, std::size_t size) {
+        return std::format("POST /work/{}?q=a+b HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\n"
+                           "Cookie: session=test\r\nAuthorization: Bearer loopback-test-value\r\n"
+                           "Content-Length: {}\r\n\r\n", id, size);
+    };
+
+    // The second record leaves room in one read for the end of the first.
+    // A reply on the preceding record proves the first read has taken place.
+    const auto wide = [&](char c) {
+        return std::string(wide_start) + std::string(c == 'L' ? fill : fill - 256, c) + "\r\n\r\n";
+    };
+    auto finish_wide = client.begin_record(as_bytes(wide('L') + wide('R')),
+        record + tls::Tls13TcpServer::kRecordOverhead - 1,
+        as_bytes("GET /mark/before HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    expect(client, "/mark/before");
+    probe();
+    finish_wide();
+    expect(client, "L");
+    expect(client, "R");
+
+    // One authenticated record spans inline dispatch, worker handoff and a pending request.
+    client.send(as_bytes("GET /mark/first HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+                         post("small", 257) + payload.substr(0, 257) + "GET /mark/next HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    require(entered.try_acquire_for(5s), "Worker received the small upload");
+    probe(); // Reuse the same reactor's receive storage before the worker inspects its request.
+    resume.release();
+    expect(client, "/mark/first");
+    expect(client, "/work/small");
+    expect(client, "/mark/next");
+
+    // Exceed both the retained field count and the vector capacity limit.
+    // A following inline request must observe exactly its own Host field.
+    for (unsigned count : {18u, 66u}) {
+        auto request = post("large", payload.size());
+        request.resize(request.size() - 2);
+        for (unsigned i = 0; i < count; ++i)
+            request += std::format("X-{}-{}: {}\r\n", std::string(72, 'k'), i, std::string(160, 'v'));
+        request += "\r\n" + payload + "GET /mark/clean HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.send(as_bytes(request));
+        expect(client, "/work/large");
+        expect(client, "/mark/clean");
+    }
+
+    // Wait for a reply before completing each fragment, independent of TCP coalescing.
+    client.send(as_bytes("GET /mark/idle HTTP/1.1\r\nHost: localhost\r\n\r\nGE"));
+    expect(client, "/mark/idle");
+    probe();
+    client.send(as_bytes("T /mark/tail HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    expect(client, "/mark/tail");
+    client.send(as_bytes("GET /mark/begin HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+                         post("large", payload.size()) + payload.substr(0, 1)));
+    expect(client, "/mark/begin");
+    probe();
+    client.send(as_bytes(std::string_view(payload).substr(1, payload.size() - 2)));
+    client.send(as_bytes(payload.substr(payload.size() - 1) + "GET /mark/clean HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                         "GET /limited HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    expect(client, "/work/large");
+    expect(client, "/mark/clean");
+    expect(client, "Too many requests.", 429);
+    while (client.receive_some()) require(client.plain.empty(), "No data follows the last response");
+    require(client.plain.empty(), "TLS pipeline closes without extra bytes");
+    const auto stats = server.stats();
+    require(stats.worker_pool_total == 4 && stats.rate_limited_total == 1, "Dispatch and admission occur once per request");
+    server.stop();
 }
 
 void test_websocket_trusted_loopback_proxy() {
@@ -1752,11 +1994,13 @@ void test_phase43_static_dist_cache_and_fallback() {
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
 const fsus::test::Registrar reg_h1_pipeline{"http1", "pipeline_boundaries", fsus::test::Tier::Fast, test_http1_pipeline_boundaries};
+const fsus::test::Registrar reg_h1_tls_deadline{"http1", "tls_record_deadline", fsus::test::Tier::Fast, test_http1_tls_record_deadline};
 const fsus::test::Registrar reg_h1_backpressure{"http1", "tls_backpressure", fsus::test::Tier::Fast, test_http1_tls_backpressure};
 const fsus::test::Registrar reg_h1_revoked{"http1", "sendfile_revocation", fsus::test::Tier::Fast, test_http1_sendfile_revocation};
 const fsus::test::Registrar reg_h1_deferred{"http1", "deferred_lifecycle", fsus::test::Tier::Fast, test_http1_deferred_lifecycle};
 const fsus::test::Registrar reg_h1_tls_file{"http1", "tls_file_pipeline", fsus::test::Tier::Fast, test_http1_tls_file_pipeline};
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
+const fsus::test::Registrar reg_h1_tls_input{"http1", "tls_input_lifetime", fsus::test::Tier::Fast, test_http1_tls_input_lifetime};
 const fsus::test::Registrar reg_ws_proxy{"http1", "websocket_trusted_loopback_proxy", fsus::test::Tier::Fast, test_websocket_trusted_loopback_proxy};
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
 const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor", fsus::test::Tier::Fast, test_http_pipeline_router_gzip_and_live_reactor};

@@ -2088,10 +2088,13 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 
 // Only the next receive window can grow the allocation. In particular, a
 // series of short reads must not reserve and recopy a growing prefix each time.
-void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra) {
+void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra, Http1UploadSlot* slot = nullptr) {
     const auto limit = cs.pending_body_size;
     const auto need = std::min(limit, std::max<std::size_t>(65536, used + extra));
-    if (need > cs.in_buf.capacity()) OwnedBody::grow_input(cs.in_buf, need, body_reserve_target(need, limit));
+    if (need <= cs.in_buf.capacity()) return;
+    const auto target = body_reserve_target(need, limit);
+    if (slot && target < limit && slot->try_take(cs.fd, cs.in_buf, limit)) return;
+    OwnedBody::grow_input(cs.in_buf, need, target);
 }
 
 // Both borrowed recv storage and connection-owned plaintext use the same
@@ -2111,7 +2114,9 @@ void retain_http_input(ConnState& cs, std::string_view tail, bool borrowed) {
         if (cs.in_consumed) cs.in_buf.erase(0, cs.in_consumed);
     }
     cs.in_consumed = 0;
-    if (cs.pending_body_size) reserve_http_input(cs, tail.size(), 1);
+    // For larger uploads wait for the next receive window. Its reservation
+    // can then include the current prefix without an intermediate 64 KiB copy.
+    if (cs.pending_body_size && cs.pending_body_size <= 65536) reserve_http_input(cs, tail.size(), 1);
     if (borrowed) cs.in_buf.assign(tail);
 }
 
@@ -3118,16 +3123,42 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     ptr.reset();
                     return;
                 }
-                ptr->reset_for_reuse();
-                if (ptr->headers.capacity() > 64) std::vector<HeaderPair>{}.swap(ptr->headers);
+                ptr->reset_non_headers_for_reuse();
+                // Only one pooled request retains field storage. Both HTTP
+                // parsers rebuild the index and trim the unused slots before
+                // dispatch. Wipe live bytes even in fields we are dropping.
+                auto& fields = ptr->headers;
+                const auto keep = req_free_pool.empty() && fields.capacity() <= 64
+                    ? std::min<std::size_t>(fields.size(), 16) : 0;
+                for (auto& [name, value] : fields) {
+                    sec::secure_zero(name.data(), name.size());
+                    sec::secure_zero(value.data(), value.size());
+                    if (name.capacity() > 64) std::string{}.swap(name);
+                    else name.clear();
+                    if (value.capacity() > 128) std::string{}.swap(value);
+                    else value.clear();
+                }
+                if (fields.capacity() > 64) std::vector<HeaderPair>{}.swap(fields);
+                else fields.resize(keep);
                 req_free_pool.push_back(std::move(ptr));
             };
 
-            // Feed and seal are synchronous, so RX and TX can share one reactor-local buffer.
-            // No pointer into this scratch survives a call or crosses a connection boundary.
+            // Synchronous RX and TX reuse the same wire storage. Keep the first
+            // HTTP/1 plaintext separate so an inline response cannot overwrite
+            // its pipelined suffix. A read can also finish one previous record.
             using TcpTls = tls::Tls13TcpServer;
+            constexpr auto record_wire = TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
+            constexpr auto head_capacity = 2 * record_wire;
             auto tls_scratch = impl_->cfg.enable_tcp_tls
-                ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes) : nullptr;
+                ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes + head_capacity) : nullptr;
+            struct TlsHttpInput {
+                std::uint8_t* data;
+                std::size_t used = 0;
+                ~TlsHttpInput() { if (used) sec::secure_zero(data, used); }
+                [[nodiscard]] std::string_view view() const noexcept {
+                    return {reinterpret_cast<const char*>(data), used};
+                }
+            };
             std::vector<int> evict_fds;
             std::vector<int> graceful_h2_fds;
             evict_fds.reserve(32);
@@ -3162,7 +3193,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 wctx.poller.queue_modify(cs.fd, static_cast<std::uint64_t>(cs.fd), want_r, want_w);
             };
 
+            Http1UploadSlot upload_slot;
             auto close_conn = [&](int cfd) {
+                upload_slot.release(cfd);
                 if (ConnState* cs = conns.find(cfd)) {
                     if (cs->deferred_stop) cs->deferred_stop->request_stop();
                     if (cs->is_websocket && cs->ws_conn) {
@@ -3229,6 +3262,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return 1;
             };
 
+            // Call only after consuming all HTTP input. A partial TLS record
+            // starts the same fixed deadline as a partial request. Neither
+            // record fragments nor a transition to HTTP parsing renew it.
+            auto track_tls_prefix = [&](ConnState& cs, std::int64_t now_ns) noexcept {
+                if (!cs.tls || !cs.tls->is_complete() || cs.pending_request || cs.in_flight_async ||
+                    cs.has_active_resp || cs.is_websocket || cs.protocol == ConnProtocol::Http2) return;
+                if (cs.tls->has_partial_input()) conns.set_header_timer(cs, now_ns);
+                else if (cs.header_start_ns) conns.set_header_timer(cs, 0);
+            };
+
             auto send_tls_burst = [&](ConnState& cs, std::span<const std::span<const std::uint8_t>> parts,
                                       std::int64_t now_ns, bool more = false) -> int {
                 const auto size = cs.tls->encrypt_app_data_burst(parts, {tls_scratch.get(), TcpTls::kBurstWireBytes});
@@ -3236,28 +3279,32 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return send_wire(cs, {tls_scratch.get(), size}, now_ns, more);
             };
 
-            auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns) -> int {
+            // Return the wire byte count, zero on EOF or would-block, and -1 on failure.
+            auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns, TlsHttpInput* head = nullptr) -> int {
                 if (!cs.tls) return 0;
                 const bool was_complete = cs.tls->is_complete();
                 // Control responses must also stay bounded if a peer stops reading.
                 if (was_complete && cs.wire_tx.size() - cs.wire_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 bool wb = false;
                 const auto limit = cs.pending_body_size > TcpTls::kMaxRecordPlaintext
-                    ? TcpTls::kBurstWireBytes : TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
+                    ? TcpTls::kBurstWireBytes : record_wire;
                 const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), limit}, wb);
                 if (n < 0) return wb ? 0 : -1;
                 if (n == 0) {
                     if (wb) return 0;
                     cs.tls_peer_eof = true;
-                    return cs.tls->is_complete() ? 1 : -1;
+                    return cs.tls->is_complete() ? 0 : -1;
                 }
                 conns.touch_activity(cs, now_ns);
                 if (cs.pending_body_size > cs.in_buf.capacity()) {
-                    reserve_http_input(cs, cs.in_buf.size(), TcpTls::kBurstPlaintext);
+                    reserve_http_input(cs, cs.in_buf.size(), TcpTls::kBurstPlaintext, &upload_slot);
                 }
                 const bool tx_idle = !cs.wire_pending();
-                if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
-                                            cs.in_buf, cs.wire_tx)) {
+                const auto wire = std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n));
+                const bool accepted = head
+                    ? cs.tls->feed_encrypted_into(wire, head->data, head->used, head_capacity, cs.in_buf, cs.wire_tx)
+                    : cs.tls->feed_encrypted(wire, cs.in_buf, cs.wire_tx);
+                if (!accepted) {
                     (void)flush_wire_tx(cs, now_ns);
                     return -1;
                 }
@@ -3268,12 +3315,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (fl == 0) set_interest(cs, cs.want_read, true);
                 }
                 if (!was_complete && cs.tls->is_complete()) {
-                    if (cs.in_buf.size() == cs.in_consumed) conns.set_header_timer(cs, 0);
                     if (cs.tls->negotiated_alpn() == "http/1.1" && cs.protocol == ConnProtocol::Probing) {
                         cs.protocol = ConnProtocol::Http1;
                     }
+                    if (cs.in_buf.size() == cs.in_consumed) {
+                        conns.set_header_timer(cs, 0);
+                        if (cs.protocol == ConnProtocol::Http1 || cs.tls->negotiated_alpn().empty())
+                            track_tls_prefix(cs, now_ns);
+                    }
                 }
-                return 1;
+                return static_cast<int>(n);
             };
 
             auto pump_tls_rx_h2 = [&](ConnState& cs, std::int64_t now_ns) -> int {
@@ -4322,6 +4373,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             req.body.assign(part.begin(), part.end());
                             consumed = size;
                         }
+                        upload_slot.release(cs.fd);
                         cs.pending_body_size = 0;
                     } else {
                         step = try_parse_http_view(cs, input.data(), input.size(), consumed, req);
@@ -4359,8 +4411,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         break;
                     }
                 }
+                const bool drained = input.empty();
                 retain_http_input(cs, input, !borrowed.empty());
-                return flush_batch(cs, batch, now_ns);
+                if (!flush_batch(cs, batch, now_ns)) return false;
+                if (drained) track_tls_prefix(cs, now_ns);
+                return true;
             };
 
             auto adopt_client = [&](sys::AcceptedClient&& ac, std::int64_t now_ns) {
@@ -4450,6 +4505,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (!process_http_requests(*cs, now_ns)) {
                                 close_conn(cs->fd);
                             }
+                        } else {
+                            track_tls_prefix(*cs, now_ns);
                         }
                     });
                 }
@@ -4880,7 +4937,25 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     if (cs.tls && !cs.has_active_resp && !cs.in_flight_async) {
                         if (ev_readable) {
-                            if (pump_tls_rx(cs, now_ns) < 0) {
+                            if (cs.protocol == ConnProtocol::Http1 && cs.tls->is_complete() &&
+                                !cs.pending_request && !cs.pending_body_size && cs.in_buf.empty()) {
+                                TlsHttpInput head{tls_scratch.get() + TcpTls::kBurstWireBytes};
+                                // Even a control-only read must update the fixed
+                                // deadline for a partial following record.
+                                if (pump_tls_rx(cs, now_ns, &head) < 0 || !cs.in_buf.empty() ||
+                                    (cs.tls_peer_eof && !head.used) || !process_http_requests(cs, now_ns, head.view())) {
+                                    close_conn(cfd);
+                                }
+                                continue;
+                            }
+                            auto received = pump_tls_rx(cs, now_ns);
+                            // Retry once after a full burst, only while waiting for
+                            // the same body. Yield on a short read or control output.
+                            if (received == static_cast<int>(TcpTls::kBurstWireBytes) &&
+                                cs.pending_body_size > cs.in_buf.size() && !cs.tls_peer_eof && !cs.wire_pending()) {
+                                received = pump_tls_rx(cs, now_ns);
+                            }
+                            if (received < 0) {
                                 close_conn(cfd);
                                 continue;
                             }
@@ -4959,22 +5034,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
 
                         if (cs.pending_body_size > buffered + rbuf.size()) {
-                            // Large HTTP/1.1 body in flight: read directly into cs.in_buf in adaptive
-                            // 64 KiB chunks (up to 256 KiB per event turn) to skip rbuf copies and cut syscalls.
+                            // Preserve the per-turn budget. Smaller reads on
+                            // multi-turn bodies reduce pauses between bursts.
+                            constexpr std::size_t turn = 256 * 1024;
+                            const bool narrow = cs.pending_body_size > turn * 4;
+                            const std::size_t chunk = narrow ? 32768 : 65536;
+                            const unsigned chunks = narrow ? 8 : 4;
                             bool closed_peer = false;
-                            for (unsigned chunk_iter = 0; chunk_iter < 4; ++chunk_iter) {
+                            for (unsigned chunk_iter = 0; chunk_iter < chunks; ++chunk_iter) {
                                 const std::size_t cur_buffered = cs.in_buf.size() - cs.in_consumed;
                                 if (cs.pending_body_size <= cur_buffered) break;
                                 const std::size_t rem = cs.pending_body_size - cur_buffered;
-                                const std::size_t want = std::min<std::size_t>(rem, 65536);
-                                reserve_http_input(cs, cur_buffered, want);
+                                const auto want = std::min(rem, chunk);
+                                reserve_http_input(cs, cur_buffered, want, &upload_slot);
                                 bool wb = false;
                                 const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
                                 if (nr <= 0) {
                                     if (!wb) closed_peer = true;
                                     break;
                                 }
-                                conns.touch_activity(cs, now_ns);
+                                if (chunk_iter == 0) conns.touch_activity(cs, now_ns);
                                 if (static_cast<std::size_t>(nr) < want) break;
                             }
                             if (closed_peer) {
@@ -5003,6 +5082,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const auto detected = http2::probe_preface(as_bytes(cs.in_buf));
                         if (detected == http2::PrefaceState::Incomplete) {
                             if (!cs.in_buf.empty()) conns.set_header_timer(cs, now_ns);
+                            else if (cs.tls && cs.tls->negotiated_alpn().empty()) track_tls_prefix(cs, now_ns);
                             continue;
                         }
                         if (detected == http2::PrefaceState::Match) {

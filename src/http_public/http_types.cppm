@@ -139,6 +139,15 @@ public:
     }
 };
 
+// One per reactor. A partial HTTP/1 body may borrow an already allocated
+// string ahead of normal growth. Only one such body may be parked at a time.
+class Http1UploadSlot {
+    int fd_ = -1;
+public:
+    [[nodiscard]] bool try_take(int fd, std::string& input, std::size_t limit);
+    void release(int fd) noexcept { if (fd_ == fd) fd_ = -1; }
+};
+
 class Request {
 public:
     Method method = Method::Get;
