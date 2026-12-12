@@ -581,6 +581,31 @@ test('FSPK admission resolves posting IDs in bounded and sparse ranges without p
   }
 })
 
+test('FSPK admission distinguishes literal zero from a multi-byte position count', () => {
+  const docs = [1, 2, 3].map(id => ({
+    id, title: 'Example', summary: '', views: 0, publishedAt: 1_700_000_000_000, length: 128,
+  }))
+  const page = buildSyntheticFspkPage(docs, [{
+    hash: hashTerm32('example'), idf: 1,
+    postings: docs.map(({ id }) => ({
+      docId: id, titleBucket: 0, metaBucket: 0, bodyBucket: 1,
+      positions: id === 2 ? Array.from({ length: 128 }, (_, pos) => ({ pos, width: 1, field: 4 })) : [],
+    })),
+  }])
+  assert.equal(validateCorpusPage(page).docCount, 3)
+  const base = L.SearchPackagePayloadOffset
+  const start = base + new DataView(page.buffer).getUint32(base + 60, true)
+  // One-byte DF, five bytes for row 1, then one ID delta and three buckets.
+  assert.deepEqual([...page.subarray(start + 10, start + 12)], [0x80, 1])
+  const seen = new Set([9])
+  page[start + 11] = 0
+  assert.throws(() => validateCorpusPage(page, seen), /varint encoding/)
+  page[start + 11] = 1
+  page[page.length - 1] = 0x80
+  assert.throws(() => validateCorpusPage(page, seen), /posting length/)
+  assert.deepEqual([...seen], [9])
+})
+
 test('Page frequencies preserve unsigned hashes, long document totals and every supported DF width', () => {
   const doc = { title: 'Alpha', summary: '', length: 30_000_000, views: 0, publishedAt: 1_700_000_000_000 }
   const docs = Array.from({ length: 200 }, (_, i) => ({ ...doc, id: i + 1 }))
