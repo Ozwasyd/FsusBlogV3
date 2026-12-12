@@ -837,6 +837,38 @@ void test_http2_protocol_hardening() {
         check(prefix.data() == original && prefix == "prefix",
               "Reused HTTP/1 storage publishes only the current upload prefix");
 
+        constexpr std::size_t window = 64 * 1024;
+        std::string boundary(window, 'X');
+        const auto* window_storage = boundary.data();
+        owned.adopt(std::move(boundary));
+        owned.recycle_request();
+        std::string small("now");
+        http::OwnedBody::grow_input(small, 4096, 16384);
+        require(small.data() != window_storage && small == "now", "Small prefixes keep their allocation budget");
+        http::OwnedBody::grow_input(small, window, window);
+        check(small.data() == window_storage && small == "now", "Reuse a wiped 64 KiB HTTP/1 upload");
+
+        http::Http1UploadSlot slot;
+        std::string first(window - 1, 'f'), second(window, 's');
+        require(!slot.try_take(1, second, large), "An empty upload slot does not preallocate");
+        std::string warm(large, 'x');
+        const auto* warm_storage = warm.data();
+        owned.adopt(std::move(warm));
+        owned.recycle_request();
+        require(!slot.try_take(1, first, large) && !slot.try_take(1, second, large / 2) &&
+                !slot.try_take(1, second, large * 2), "Require actual input and a matching final capacity");
+        first.push_back('f');
+        require(slot.try_take(1, first, large) && first.data() == warm_storage && first == std::string(window, 'f'),
+                "Move the prefix into existing storage without publishing stale bytes");
+        owned.adopt(std::string(large, 'y'));
+        owned.recycle_request();
+        slot.release(2);
+        require(!slot.try_take(2, second, large), "Another descriptor cannot release or duplicate an active slot");
+        slot.release(1);
+        require(slot.try_take(2, second, large) && second == std::string(window, 's'),
+                "Completion or close allows the next descriptor to use the slot");
+        slot.release(2);
+
         constexpr auto cap = http::kMaxHttpBodyBytes;
         std::size_t previous = 0;
         unsigned changes = 0;

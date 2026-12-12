@@ -300,13 +300,13 @@ namespace {
 
 namespace {
 
-// At most one large allocation per receiving thread, never per connection or
-// stream. It may replace a reservation only at the same geometric boundary.
+// At most one wiped, idle allocation per receiving thread. A normal
+// reservation can reuse it only at the matching geometric boundary.
 thread_local std::variant<std::vector<std::uint8_t>, std::string> spare_upload;
 
 template<class Storage>
 void grow_upload(Storage& current, std::size_t need, std::size_t target) {
-    if (target > 64 * 1024) {
+    if (target >= 64 * 1024) {
         auto* spare = std::get_if<Storage>(&spare_upload);
         // String capacities include implementation-specific allocation rounding.
         // Framed uploads must stay within the exact connection budget.
@@ -330,8 +330,22 @@ void OwnedBody::grow_input(std::string& input, std::size_t need, std::size_t tar
     grow_upload(input, need, target);
 }
 
+bool Http1UploadSlot::try_take(int fd, std::string& input, std::size_t limit) {
+    // Never reserve on the strength of a Content-Length. This path moves
+    // only a wiped allocation of the same size, after receiving body bytes.
+    if (fd_ >= 0 || fd < 0 || input.size() < 64 * 1024 || input.size() >= limit ||
+        limit > 2 * 1024 * 1024) return false;
+    auto* spare = std::get_if<std::string>(&spare_upload);
+    if (!spare || spare->capacity() < limit || spare->capacity() > limit + 63) return false;
+    spare->assign(input.data(), input.size());
+    sec::secure_zero(input.data(), input.size());
+    input = std::move(*spare);
+    fd_ = fd;
+    return true;
+}
+
 void OwnedBody::recycle_large() noexcept {
-    if (size() >= 128 * 1024 && capacity() <= 2 * 1024 * 1024 + 64) {
+    if (size() >= 64 * 1024 && capacity() <= 2 * 1024 * 1024 + 64) {
         std::visit([](auto& data) {
             sec::secure_zero(data.data(), data.size());
             data.clear();

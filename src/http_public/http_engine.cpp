@@ -2088,10 +2088,13 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 
 // Only the next receive window can grow the allocation. In particular, a
 // series of short reads must not reserve and recopy a growing prefix each time.
-void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra) {
+void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra, Http1UploadSlot* slot = nullptr) {
     const auto limit = cs.pending_body_size;
     const auto need = std::min(limit, std::max<std::size_t>(65536, used + extra));
-    if (need > cs.in_buf.capacity()) OwnedBody::grow_input(cs.in_buf, need, body_reserve_target(need, limit));
+    if (need <= cs.in_buf.capacity()) return;
+    const auto target = body_reserve_target(need, limit);
+    if (slot && target < limit && slot->try_take(cs.fd, cs.in_buf, limit)) return;
+    OwnedBody::grow_input(cs.in_buf, need, target);
 }
 
 // Both borrowed recv storage and connection-owned plaintext use the same
@@ -2111,7 +2114,9 @@ void retain_http_input(ConnState& cs, std::string_view tail, bool borrowed) {
         if (cs.in_consumed) cs.in_buf.erase(0, cs.in_consumed);
     }
     cs.in_consumed = 0;
-    if (cs.pending_body_size) reserve_http_input(cs, tail.size(), 1);
+    // For larger uploads wait for the next receive window. Its reservation
+    // can then include the current prefix without an intermediate 64 KiB copy.
+    if (cs.pending_body_size && cs.pending_body_size <= 65536) reserve_http_input(cs, tail.size(), 1);
     if (borrowed) cs.in_buf.assign(tail);
 }
 
@@ -3162,7 +3167,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 wctx.poller.queue_modify(cs.fd, static_cast<std::uint64_t>(cs.fd), want_r, want_w);
             };
 
+            Http1UploadSlot upload_slot;
             auto close_conn = [&](int cfd) {
+                upload_slot.release(cfd);
                 if (ConnState* cs = conns.find(cfd)) {
                     if (cs->deferred_stop) cs->deferred_stop->request_stop();
                     if (cs->is_websocket && cs->ws_conn) {
@@ -3263,7 +3270,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 conns.touch_activity(cs, now_ns);
                 if (cs.pending_body_size > cs.in_buf.capacity()) {
-                    reserve_http_input(cs, cs.in_buf.size(), TcpTls::kBurstPlaintext);
+                    reserve_http_input(cs, cs.in_buf.size(), TcpTls::kBurstPlaintext, &upload_slot);
                 }
                 const bool tx_idle = !cs.wire_pending();
                 if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
@@ -4336,6 +4343,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             req.body.assign(part.begin(), part.end());
                             consumed = size;
                         }
+                        upload_slot.release(cs.fd);
                         cs.pending_body_size = 0;
                     } else {
                         step = try_parse_http_view(cs, input.data(), input.size(), consumed, req);
@@ -4986,7 +4994,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (cs.pending_body_size <= cur_buffered) break;
                                 const std::size_t rem = cs.pending_body_size - cur_buffered;
                                 const std::size_t want = std::min<std::size_t>(rem, 65536);
-                                reserve_http_input(cs, cur_buffered, want);
+                                reserve_http_input(cs, cur_buffered, want, &upload_slot);
                                 bool wb = false;
                                 const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
                                 if (nr <= 0) {
