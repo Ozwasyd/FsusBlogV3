@@ -121,6 +121,39 @@ void hkdf_expand_label_sha384(
     std::span<const std::uint8_t> context,
     std::span<std::uint8_t> out) noexcept;
 
+namespace detail {
+
+// Shared by the GHASH and POLYVAL fallbacks. Their bit orders and
+// reduction polynomials differ, but the unreduced product is the same.
+__extension__ using Polynomial128 = unsigned __int128;
+
+// Software carry-less product on 64-bit targets. A residue class has
+// one coefficient every four bits. Omit one nibble from x so at most
+// fifteen partial products can meet in any digit of an integer product.
+// Mask off the parity bits before adding the omitted terms over GF(2).
+[[nodiscard]] inline Polynomial128 clmul64_soft(std::uint64_t x, std::uint64_t y) noexcept {
+    constexpr std::uint64_t stripe = 0x1111111111111111ULL;
+    constexpr auto wide = static_cast<Polynomial128>(stripe) | (static_cast<Polynomial128>(stripe) << 64);
+    Polynomial128 result = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto mask = sec::ct_barrier_u64(0ULL - ((x >> i) & 1));
+        result ^= static_cast<Polynomial128>(mask & y) << i;
+    }
+    x &= ~std::uint64_t{15};
+    for (unsigned i = 0; i < 4; ++i) {
+        Polynomial128 products = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto a = x & (stripe << j);
+            const auto b = y & (stripe << ((i + 4 - j) & 3));
+            products ^= static_cast<Polynomial128>(a) * b;
+        }
+        result ^= products & (wide << i);
+    }
+    return result;
+}
+
+} // namespace detail
+
 // Pre-expanded hardware-accelerated AES-128/256-GCM + ECB/CTR context (zero-alloc QUIC/DRBG/SIV crypto)
 class alignas(16) AesGcmContext {
 public:

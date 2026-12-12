@@ -95,36 +95,29 @@ inline __m128i polyval_mul_pclmul(__m128i a, __m128i b) noexcept {
 #else
 
 void polyval_mul_scalar(std::uint8_t s[16], const std::uint8_t h[16]) noexcept {
-    // Constant-time GF(2^128) POLYVAL dot(s, h) = s * h * x^-128 mod (x^128+x^127+x^126+x^121+1)
-    auto clmul64 = [](std::uint64_t a, std::uint64_t b, std::uint64_t& out_lo, std::uint64_t& out_hi) noexcept {
-        std::uint64_t lo = 0, hi = 0;
-        for (int i = 0; i < 64; ++i) {
-            const std::uint64_t mask = 0ULL - ((b >> i) & 1ULL);
-            lo ^= (a << i) & mask;
-            if (i > 0) hi ^= (a >> (64 - i)) & mask;
-        }
-        out_lo = lo;
-        out_hi = hi;
+    // RFC 8452 section 3. POLYVAL uses little-endian coefficients.
+    using crypto::detail::clmul64_soft;
+    using crypto::detail::Polynomial128;
+    const auto a0 = read_u64_le(s), a1 = read_u64_le(s + 8);
+    const auto b0 = read_u64_le(h), b1 = read_u64_le(h + 8);
+    const auto a = clmul64_soft(a0, b0);
+    const auto b = clmul64_soft(a1, b1);
+    const auto mid = clmul64_soft(a0 ^ a1, b0 ^ b1) ^ a ^ b;
+    const auto lo = a ^ (mid << 64);
+    const auto hi = b ^ (mid >> 64);
+
+    // Two Montgomery steps divide by x^128 in the field. The fixed
+    // multiplier 0xc200000000000000 is x^63 + x^62 + x^57.
+    const auto fold = [](std::uint64_t v) {
+        const auto wide = static_cast<Polynomial128>(v);
+        return (wide << 63) ^ (wide << 62) ^ (wide << 57);
     };
-    const std::uint64_t a0 = read_u64_le(s), a1 = read_u64_le(s + 8);
-    const std::uint64_t b0 = read_u64_le(h), b1 = read_u64_le(h + 8);
-    std::uint64_t lo0, lo1, hi0, hi1, m0, m1;
-    clmul64(a0, b0, lo0, lo1);
-    clmul64(a1, b1, hi0, hi1);
-    clmul64(a0 ^ a1, b0 ^ b1, m0, m1);
-    m0 ^= lo0 ^ hi0;
-    m1 ^= lo1 ^ hi1;
-    std::uint64_t c0 = lo0, c1 = lo1 ^ m0, c2 = m1 ^ hi0, c3 = hi1;
-    constexpr std::uint64_t kQ = 0xC200000000000000ULL;
-    std::uint64_t t0, t1;
-    clmul64(c0, kQ, t0, t1);
-    c1 ^= t0;
-    c2 ^= t1 ^ c0;
-    clmul64(c1, kQ, t0, t1);
-    c2 ^= t0;
-    c3 ^= t1 ^ c1;
-    write_u64_le(s, c2);
-    write_u64_le(s + 8, c3);
+    const auto c0 = static_cast<std::uint64_t>(lo);
+    const auto step = fold(c0);
+    const auto c1 = static_cast<std::uint64_t>((lo >> 64) ^ step);
+    const auto result = hi ^ c0 ^ (step >> 64) ^ fold(c1) ^ (static_cast<Polynomial128>(c1) << 64);
+    write_u64_le(s, static_cast<std::uint64_t>(result));
+    write_u64_le(s + 8, static_cast<std::uint64_t>(result >> 64));
 }
 
 #endif
@@ -132,20 +125,24 @@ void polyval_mul_scalar(std::uint8_t s[16], const std::uint8_t h[16]) noexcept {
 // Lazy 8-way batched POLYVAL state (skips H^2..H^8 precompute on short messages < 128 B!)
 struct PolyvalState {
     alignas(16) std::array<std::uint8_t, 16> s{};
-    alignas(16) std::array<std::uint8_t, 16> h[8]{}; // h[0]=H^1 .. h[7]=H^8
+    // The stitched implementation consumes one contiguous 128-byte span.
+    alignas(16) std::array<std::uint8_t, 128> powers{};
     bool powers_ready = false;
+
+    std::uint8_t* power(unsigned exponent) noexcept {
+        return powers.data() + 16 * (exponent - 1);
+    }
 
     void init(std::span<const std::uint8_t, 16> key) noexcept {
         s.fill(0);
-        std::memcpy(h[0].data(), key.data(), 16);
+        std::memcpy(power(1), key.data(), 16);
         powers_ready = false;
     }
 
-    void ensure_powers8() noexcept {
-        if (powers_ready) return;
-        powers_ready = true;
+    bool ensure_powers8() noexcept {
+        if (powers_ready) return true;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
-        uint8x16_t h1 = vld1q_u8(h[0].data());
+        uint8x16_t h1 = vld1q_u8(power(1));
         uint8x16_t h2 = polyval_mul_neon(h1, h1);
         uint8x16_t h3 = polyval_mul_neon(h2, h1);
         uint8x16_t h4 = polyval_mul_neon(h2, h2);
@@ -153,15 +150,15 @@ struct PolyvalState {
         uint8x16_t h6 = polyval_mul_neon(h4, h2);
         uint8x16_t h7 = polyval_mul_neon(h4, h3);
         uint8x16_t h8 = polyval_mul_neon(h4, h4);
-        vst1q_u8(h[1].data(), h2);
-        vst1q_u8(h[2].data(), h3);
-        vst1q_u8(h[3].data(), h4);
-        vst1q_u8(h[4].data(), h5);
-        vst1q_u8(h[5].data(), h6);
-        vst1q_u8(h[6].data(), h7);
-        vst1q_u8(h[7].data(), h8);
+        vst1q_u8(power(2), h2);
+        vst1q_u8(power(3), h3);
+        vst1q_u8(power(4), h4);
+        vst1q_u8(power(5), h5);
+        vst1q_u8(power(6), h6);
+        vst1q_u8(power(7), h7);
+        vst1q_u8(power(8), h8);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
-        __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h[0].data()));
+        __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(power(1)));
         __m128i h2 = polyval_mul_pclmul(h1, h1);
         __m128i h3 = polyval_mul_pclmul(h2, h1);
         __m128i h4 = polyval_mul_pclmul(h2, h2);
@@ -169,35 +166,36 @@ struct PolyvalState {
         __m128i h6 = polyval_mul_pclmul(h4, h2);
         __m128i h7 = polyval_mul_pclmul(h4, h3);
         __m128i h8 = polyval_mul_pclmul(h4, h4);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[1].data()), h2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[2].data()), h3);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[3].data()), h4);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[4].data()), h5);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[5].data()), h6);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[6].data()), h7);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(h[7].data()), h8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(2)), h2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(3)), h3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(4)), h4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(5)), h5);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(6)), h6);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(7)), h7);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(power(8)), h8);
 #else
-        for (int i = 1; i < 8; ++i) {
-            std::memcpy(h[i].data(), h[i - 1].data(), 16);
-            polyval_mul_scalar(h[i].data(), h[0].data());
-        }
+        // The serial reduction only consumes H. Skip the stitched
+        // operation and the seven unused powers when it is unavailable.
+        return false;
 #endif
+        powers_ready = true;
+        return true;
     }
 
     void update_block(const std::uint8_t blk[16]) noexcept {
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
         uint8x16_t cur = veorq_u8(vld1q_u8(s.data()), vld1q_u8(blk));
-        vst1q_u8(s.data(), polyval_mul_neon(cur, vld1q_u8(h[0].data())));
+        vst1q_u8(s.data(), polyval_mul_neon(cur, vld1q_u8(power(1))));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
         __m128i cur = _mm_xor_si128(
             _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data())),
             _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk)));
         _mm_storeu_si128(
             reinterpret_cast<__m128i*>(s.data()),
-            polyval_mul_pclmul(cur, _mm_loadu_si128(reinterpret_cast<const __m128i*>(h[0].data()))));
+            polyval_mul_pclmul(cur, _mm_loadu_si128(reinterpret_cast<const __m128i*>(power(1)))));
 #else
         for (int i = 0; i < 16; ++i) s[i] ^= blk[i];
-        polyval_mul_scalar(s.data(), h[0].data());
+        polyval_mul_scalar(s.data(), power(1));
 #endif
     }
 
@@ -210,7 +208,7 @@ struct PolyvalState {
             poly64x2_t ph[8];
             poly64_t hx[8];
             for (int k = 0; k < 8; ++k) {
-                const uint64x2_t hv = vld1q_u64(reinterpret_cast<const std::uint64_t*>(h[7 - k].data()));
+                const uint64x2_t hv = vld1q_u64(reinterpret_cast<const std::uint64_t*>(power(8 - k)));
                 ph[k] = vreinterpretq_p64_u64(hv);
                 hx[k] = vgetq_lane_p64(vreinterpretq_p64_u64(veorq_u64(hv, vextq_u64(hv, hv, 1))), 0);
             }
@@ -265,7 +263,7 @@ struct PolyvalState {
             __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data()));
             __m128i hv[8], hxv[8];
             for (int k = 0; k < 8; ++k) {
-                hv[k] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h[7 - k].data()));
+                hv[k] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(power(8 - k)));
                 hxv[k] = _mm_xor_si128(hv[k], _mm_srli_si128(hv[k], 8));
             }
             while (off + 128 <= data.size()) {
@@ -320,7 +318,7 @@ struct PolyvalState {
 
     void wipe() noexcept {
         sec::secure_zero(s);
-        sec::secure_zero(h, sizeof(h));
+        sec::secure_zero(powers);
         powers_ready = false;
     }
 };
@@ -418,14 +416,13 @@ bool Aes256GcmSivContext::open(
     pv.update_padded(aad);
     if (!ciphertext.empty()) {
         bool stitched_done = false;
-        if (ciphertext.size() >= 128) {
-            pv.ensure_powers8();
+        if (ciphertext.size() >= 128 && pv.ensure_powers8()) {
             stitched_done = enc_aes.xor_ctr_le32_polyval(
                 init_ctr,
                 ciphertext.data(),
                 dst_plaintext,
                 ciphertext.size(),
-                std::span<const std::uint8_t, 128>(pv.h[0].data(), 128),
+                pv.powers,
                 pv.s);
         }
         if (!stitched_done) {
