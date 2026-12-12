@@ -1389,6 +1389,64 @@ function shortPrefixWeights(
   return weights;
 }
 
+/** Exact statistics for an already verified page whose full bytes do not fit in the cache. */
+export type PageFrequencies = Readonly<{
+  hashes: Uint32Array;
+  counts: Uint8Array;
+  documents: number;
+  totalLength: number;
+}>;
+
+const frequencyEntryBytes = Uint32Array.BYTES_PER_ELEMENT + Uint8Array.BYTES_PER_ELEMENT;
+
+function sumDocumentLengths(b: ByteView, docAt: number, count: number): number {
+  let total = 0;
+  for (let row = 0; row < count; row++) total += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+  return total;
+}
+
+export function pageFrequencyBytes(payload: Uint8Array): number {
+  return readShardHeader(openBytes(payload.subarray(L.SearchPackagePayloadOffset))).termCount * frequencyEntryBytes;
+}
+
+export function summarizeAdmittedPage(payload: Uint8Array, budget: number): PageFrequencies | undefined {
+  const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
+  const { termCount, docCount, termAt, docAt, postingAt } = readShardHeader(b);
+  const size = termCount * frequencyEntryBytes;
+  if (size > budget || docCount > 255) return undefined;
+  const data = new ArrayBuffer(size);
+  const hashes = new Uint32Array(data, 0, termCount);
+  const counts = new Uint8Array(data, hashes.byteLength, termCount);
+  // FSPK validation guarantees strictly increasing hashes and a count in [1, docCount].
+  for (let i = 0; i < termCount; i++) {
+    const at = termAt + i * L.SearchTermRecordSize;
+    hashes[i] = b.u32(at);
+    const start = postingAt + b.u32(at + 8);
+    counts[i] = new PostingReader(b, start, start + b.u32(at + 12)).vint();
+  }
+  const totalLength = sumDocumentLengths(b, docAt, docCount);
+  return { hashes, counts, documents: docCount, totalLength };
+}
+
+export function accumulatePageFrequencies(
+  page: PageFrequencies, plan: SearchQueryPlan, stats: GlobalCorpusStats,
+): boolean | undefined {
+  const { hashes, shortPrefixes } = collectPlanHashes(plan);
+  if (shortPrefixes.length) return undefined; // Prefixes also match unindexed metadata.
+  stats.totalDocs += page.documents;
+  stats.totalDocLength += page.totalLength;
+  let matches = false;
+  let low = 0;
+  for (const hash of hashes) {
+    const i = findSortedU32(page.hashes, hash, low);
+    if (i < 0) continue;
+    low = i + 1;
+    matches = true;
+    stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + page.counts[i]);
+  }
+  return matches;
+}
+
 /**
  * Always accumulate the full page. Return whether Pass 2 could have any candidate rows.
  * Keep in sync with the two sources of rows in scoreAdmittedCorpusPageGlobal.
@@ -1408,11 +1466,7 @@ export function accumulateGlobalCorpusStats(
   const { termCount, docCount, termAt, docAt, postingAt } = header;
   if (docCount === 0) return false;
   stats.totalDocs += docCount;
-  let pageDocLength = 0;
-  for (let row = 0; row < docCount; row++) {
-    pageDocLength += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
-  }
-  stats.totalDocLength += pageDocLength;
+  stats.totalDocLength += sumDocumentLengths(b, docAt, docCount);
   let hasRows = false;
   for (let i = 0; i < hashes.length; i++) {
     const hash = hashes[i];

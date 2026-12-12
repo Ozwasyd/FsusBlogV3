@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { test } from '@playwright/test'
+import { createVerifiedPageCache, createWideSearchReader, maxVerifiedPageCacheBytes } from '../../web/src/wideSearchReader'
 import { origin, serveSearchModule } from './wide-search-fixture'
 import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/contracts/aeds'
 import { ByteView, decodePod, PodReader, PodWriter, strictUtf8ByteLength, toHex, writePod } from '../../web/contracts/binary'
@@ -9,14 +10,17 @@ import { definePodRecord, podField } from '../../web/contracts/pod-record'
 import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/contracts/comment-read'
 import {
   accumulateGlobalCorpusStats,
+  accumulatePageFrequencies,
   createGlobalCorpusStats,
   decodeLocalSearchResult,
   finalizeGlobalCorpusStats,
+  pageFrequencyBytes,
   planLocalSearchQuery,
   queryCorpusPage,
   scoreAdmittedCorpusGlobal,
   scoreAdmittedCorpusPage,
   scoreAdmittedCorpusPageGlobal,
+  summarizeAdmittedPage,
   validateCorpusPage,
 } from '../../web/contracts/local-search'
 import { utf8ByteLength, validDraftBody, validDraftTitle } from '../../web/src/authoring/draftMarkdownImport'
@@ -530,6 +534,84 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
 })
 
+test('Page frequencies preserve unsigned hashes, long document totals and every supported DF width', () => {
+  const doc = { title: 'Alpha', summary: '', length: 30_000_000, views: 0, publishedAt: 1_700_000_000_000 }
+  const docs = Array.from({ length: 200 }, (_, i) => ({ ...doc, id: i + 1 }))
+  const terms = [hashTerm32('alpha'), hashTerm32('beta'), hashTerm32('gamma'), hashTerm32('delta'), 0, 0xffffffff]
+  const counts = [1, 127, 128, 200, 1, 200]
+  const bytes = buildSyntheticFspkPage(docs, terms.map((hash, i) => ({
+    hash, idf: 1, postings: docs.slice(0, counts[i]).map(({ id }) => ({
+      docId: id, titleBucket: 0, metaBucket: 0, bodyBucket: 1, positions: [],
+    })),
+  })))
+  validateCorpusPage(bytes)
+  const cost = pageFrequencyBytes(bytes)
+  assert.equal(cost, terms.length * 5)
+  assert.equal(summarizeAdmittedPage(bytes, cost - 1), undefined)
+  const page = summarizeAdmittedPage(bytes, cost)!
+  assert.equal(page.hashes.buffer, page.counts.buffer)
+  assert.equal(page.hashes.buffer.byteLength, cost)
+  assert.equal(page.totalLength, 6_000_000_000)
+  assert.deepEqual([...page.hashes], [...terms].sort((a, b) => a - b))
+  assert.deepEqual([...page.counts], [...page.hashes].map(h => counts[terms.indexOf(h)]))
+  for (const query of ['alpha', 'beta', 'gamma', 'delta', 'beta delta', '"alpha beta"', '中文', 'missing']) {
+    const plan = planLocalSearchQuery(query)
+    const full = createGlobalCorpusStats()
+    const cached = createGlobalCorpusStats()
+    assert.equal(accumulatePageFrequencies(page, plan, cached), accumulateGlobalCorpusStats(bytes, plan, full), query)
+    finalizeGlobalCorpusStats(full)
+    finalizeGlobalCorpusStats(cached)
+    assert.deepEqual(cached, full, query)
+    assert.deepEqual(scoreAdmittedCorpusPageGlobal(bytes, plan, cached), scoreAdmittedCorpusPageGlobal(bytes, plan, full), query)
+  }
+  const prefix = createGlobalCorpusStats()
+  assert.equal(accumulatePageFrequencies(page, planLocalSearchQuery('al'), prefix), undefined)
+  assert.deepEqual(prefix, createGlobalCorpusStats())
+})
+
+test('A partial page-frequency cache charges each backing once and leaves a complete fallback', async () => {
+  const source = [1, 2].map(id => buildSyntheticFspkPage([
+    { id, title: 'Wide', summary: '', views: 0, publishedAt: 1_700_000_000_000, length: 20 },
+  ], [{ hash: hashTerm32('wide'), idf: 1,
+    postings: [{ docId: id, titleBucket: 1, metaBucket: 0, bodyBucket: 0, positions: [] }] }]))
+  const bytes = Buffer.concat(source)
+  const window = {
+    parts: source.map((page, i) => {
+      validateCorpusPage(page)
+      return {
+        number: i + 1, documentCount: 1, firstArticleId: i + 1, lastArticleId: i + 1,
+        offset: i ? source[0].length : 0, length: page.length,
+        sha256: crypto.createHash('sha256').update(page).digest('hex'),
+      }
+    }),
+    length: bytes.length,
+  }
+  assert.equal(createVerifiedPageCache(maxVerifiedPageCacheBytes).frequencies, undefined)
+  const cache = createVerifiedPageCache(maxVerifiedPageCacheBytes + window.length)
+  const cost = pageFrequencyBytes(source[0])
+  cache.bytes = maxVerifiedPageCacheBytes - 2 * cost + 1 // Earlier windows leave space for just one summary.
+  const signal = new AbortController().signal
+  let damaged = false
+  const { scan } = createWideSearchReader({
+    async readWindow(_owner, _window, parts) {
+      const copy = new Uint8Array(bytes)
+      if (damaged) copy[8] ^= 1
+      return parts.map(({ offset, length }) => copy.subarray(offset, offset + length))
+    },
+  }, { layout: 'packed', owner: 'bounded' }, [window], cache, signal, signal => signal.throwIfAborted())
+  const seen: number[] = []
+  await scan((_, part) => seen.push(part.number))
+  assert.deepEqual(seen, [1, 2])
+  assert.equal(cache.pages.size, 0)
+  assert.deepEqual([...cache.frequencies!.pages.keys()], [1])
+  assert.equal(cache.bytes, maxVerifiedPageCacheBytes - cost + 1)
+  await scan((_, part) => seen.push(part.number), new Set([1]))
+  assert.equal(cache.bytes, maxVerifiedPageCacheBytes - cost + 1)
+  damaged = true
+  await assert.rejects(scan(() => assert.fail('unverified page reached consumer')), /page digest/)
+  assert.deepEqual(seen, [1, 2, 1])
+})
+
 test('Global statistics flag all possible scoring pages while counting every document', () => {
   function shard(id: number, terms: string[], title = 'Guide') {
     return buildSyntheticFspkPage([{ id, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }],
@@ -622,10 +704,13 @@ test('cold wide search seals only pinned pages and reuses admission after query 
   view.setInt32(16, titles.length, true)
   let offset = 0
   const pages = titles.map((title, i) => {
-    // Four padded string pools fill the verified cache. Only the fifth page contains Gamma.
+    // The four large pages leave room for the last page's frequencies but not its contents.
     const bytes = buildSyntheticFspkPage([
       { id: i + 1, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 },
-    ], [], { minimumBytes: (i === 4 ? 1 : 8) * 1024 * 1024 })
+    ], i === 4 ? [{
+      hash: hashTerm32('gamma'), idf: 1,
+      postings: [{ docId: i + 1, titleBucket: 1, metaBucket: 0, bodyBucket: 0, positions: [] }],
+    }] : [], { minimumBytes: i === 4 ? 1024 * 1024 : 8 * 1024 * 1024 - 64 })
     const sha = crypto.createHash('sha256').update(bytes).digest()
     const at = L.SearchWideManifestHeaderSize + i * L.SearchWideManifestPageRecordSize
     view.setInt32(at, i + 1, true)
@@ -699,13 +784,25 @@ test('cold wide search seals only pinned pages and reuses admission after query 
       if (!warm?.identity) throw new Error('Missing reused wide corpus')
       await wide.invalidate(warm.identity)
       // The only uncached page cannot match. A redundant first pass would materialize it.
-      Blob.prototype.arrayBuffer = function () {
+      let corrupt = false
+      Blob.prototype.arrayBuffer = async function () {
         readBytes += this.size
-        return read.call(this)
+        const bytes = await read.call(this)
+        if (corrupt) new Uint8Array(bytes)[100] ^= 1
+        return bytes
       }
       const cold = await wide.search('al', 1, 10, live)
       if (!cold?.identity) throw new Error('Missing cold wide corpus')
-      return { stale, staleSeals, canceled, cancelSeals, seals, readBytes,
+      const miss = await wide.search('absent', 1, 10, live)
+      if (!miss) throw new Error('Missing zero-hit frame')
+      const beforeHit = readBytes
+      const hit = await wide.search('gamma', 1, 10, live)
+      if (!hit) throw new Error('Missing cached-frequency hit')
+      const materialized = readBytes > beforeHit
+      corrupt = true
+      const damaged = await wide.search('ga', 1, 10, live).then(() => '', error => error.message)
+      return { stale, staleSeals, canceled, cancelSeals, seals, beforeHit, materialized, damaged,
+        empty: decode(miss.frame).total, hit: decode(hit.frame).items.map(item => item.id),
         warm: decode(warm.frame).items.map(item => item.id), cold: decode(cold.frame).items.map(item => item.id) }
     } finally {
       IDBObjectStore.prototype.put = put
@@ -714,7 +811,8 @@ test('cold wide search seals only pinned pages and reuses admission after query 
   })
   assert.deepEqual(outcome, {
     stale: 'Invalid wide search response pins', staleSeals: 0, canceled: true, cancelSeals: 1,
-    seals: 2, readBytes: 0, warm: [5], cold: [2, 1],
+    seals: 2, beforeHit: 0, materialized: true, damaged: 'Invalid wide search page digest',
+    empty: 0, hit: [5], warm: [5], cold: [2, 1],
   })
   assert.equal(downloads, 3 * pages.length)
 })
