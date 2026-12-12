@@ -1149,11 +1149,12 @@ std::vector<std::uint8_t> hkdf_sha256(
 //   zero SIMD<->GPR fmov bounces, single memory pass on seal)
 // - x86_64 AES-NI + PCLMULQDQ: hardware AESKEYGENASSIST + 4-block stitched CTR
 //   + 4-way aggregated Karatsuba Montgomery PCLMULQDQ GHASH (1 reduction/64B)
-// - Portable constant-time scalar fallback for all other targets
+// - Portable scalar fallback with a table-based AES S-box
 // ============================================================================
 namespace {
 
-#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)) && !((defined(__x86_64__) || defined(_M_X64)) && defined(__AES__))
+#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)) && \
+    !((defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__))
 constexpr std::array<std::uint8_t, 256> AesSbox = {
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
     0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,

@@ -10,8 +10,10 @@
 
 ### 1.1 Cryptography (`fsus.pqc`, `fsus.tls`, `fsus.crypto`, `fsus.quic.crypto`)
 
-- **Authenticated Encryption**: Hardware-accelerated **AES-256-GCM** (preferred, `TLS_AES_256_GCM_SHA384`) and **AES-128-GCM** (ARM64 Crypto Extensions 4-block stitched CTR + 4-way Karatsuba PMULL; x86_64 AES-NI + PCLMULQDQ; constant-time scalar fallback) plus single-block **AES-ECB** for QUIC Header Protection masks.
-- **Hashes & Key Derivation**: Hardware-accelerated **SHA-384** (primary TLS 1.3 transcript/HKDF hash), **SHA-256**, **HMAC-SHA384/256**, and RFC 8446 / RFC 9001 **HKDF-Extract / Expand / Expand-Label**.
+- **Authenticated Encryption** uses **AES-256-GCM** (preferred, `TLS_AES_256_GCM_SHA384`) or **AES-128-GCM**, plus single-block **AES-ECB** for QUIC header protection.
+  - ARM64 Crypto Extensions use stitched CTR and PMULL. The x86_64 hardware backend requires both AES-NI and PCLMULQDQ. When CPUID reports AVX2, VAES and VPCLMULQDQ, it can also use the 8-block engine. AVX-512F/BW/DQ enable the 16-block engine on spans of at least 512 bytes. It handles irregular authenticated tails with masked loads and stores. The existing tag check and failed-open buffer policy apply across all widths.
+  - The scalar fallback uses a table-based AES S-box. Deployments requiring constant-time cryptographic primitives should verify hardware support and the selected build profile.
+- **Hashes & Key Derivation**: Hardware-accelerated **SHA-384** (primary TLS 1.3 transcript/HKDF hash), **SHA-256**, **HMAC-SHA384/256**, and RFC 8446 / RFC 9001 **HKDF-Extract / Expand / Expand-Label**. The AVX2/BMI2 SHA-384 and SHA-512 compressor interleaves the round computations with a 16-word schedule.
 - **Post-Quantum & Hybrid Key Exchange & Signatures**:
   - **Hybrid `X25519MLKEM768` (`0x11EC`)** (NIST FIPS 203 ML-KEM-768 + constant-time radix-$2^{51}$ X25519) and **pure `ML-KEM-768` (`0x0201`)** (for strict PQ-only deployments with `FSUSBLOG_TLS_PQ_ONLY=1`), plus classical fallback (`X25519`, `secp256r1`) when PQ-only is not enforced.
   - **RFC 9881 ML-DSA-65 (`0x0905`)** (FIPS 204), **ECDSA P-256** (deterministic RFC 6979), and **Ed25519** (RFC 8032) for TLS 1.3 `CertificateVerify` and X.509 v3 verification.

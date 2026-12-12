@@ -135,6 +135,23 @@ void test_low_level_primitives_and_crypto() {
     check(to_lower_hex(pbk) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
           "Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector");
 
+    // FIPS 197 Appendix C and NIST SP 800-38D AES-128-GCM cases 1 and 2.
+    {
+        std::array<std::uint8_t, 32> key{};
+        std::array<std::uint8_t, 16> block{}, tag{};
+        const std::array<std::uint8_t, 12> iv{};
+        const auto short_key = std::span(key).first<16>();
+        const auto empty = crypto::aes128_gcm_seal(short_key, iv, {}, {}, tag);
+        check(empty.empty() && to_lower_hex(tag) == "58e2fccefa7e3061367f1d57a4e7455a", "Empty AES-128-GCM");
+        auto ct = crypto::aes128_gcm_seal(short_key, iv, block, {}, tag);
+        check(to_lower_hex(ct) == "0388dace60b6a392f328c2b971b2fe78" &&
+              to_lower_hex(tag) == "ab6e47d42cec13bdf53a67b21257bddf", "AES-128-GCM one block");
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i);
+        for (std::size_t i = 0; i < block.size(); ++i) block[i] = static_cast<std::uint8_t>(i * 17);
+        check(to_lower_hex(crypto::aes256_ecb_block(key, block)) == "8ea2b7ca516745bfeafc49904b496089",
+              "FIPS 197 AES-256 encryption");
+    }
+
     // Official NIST SP 800-38D AES-256-GCM Test Cases 13..16 + OpenSSL 3 cross-verified 137B/73B multi-block vector!
     auto check_gcm_vec = [&](std::string_view k_hex, std::string_view iv_hex, std::string_view pt_hex,
                              std::string_view aad_hex, std::string_view exp_ct_hex, std::string_view exp_tag_hex,
