@@ -2452,6 +2452,19 @@ struct AesGcmX86View {
 
 #else
 
+// Some x86 build profiles enable only one of AES-NI and PCLMULQDQ.
+// Use each independently when the stitched backend is unavailable.
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__)
+#define FSUS_X86_AES_ROUNDS 1
+
+inline std::uint32_t aes_sub_word(std::uint32_t word) noexcept {
+    // The four columns are identical, so ShiftRows has no effect.
+    const auto repeated = _mm_set1_epi32(std::bit_cast<int>(word));
+    return static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_aesenclast_si128(repeated, _mm_setzero_si128())));
+}
+
+#else
+
 // Bit-sliced FIPS 197 substitution, one input bit per plane.
 // Use z=0x5c and t=0xa2 in the AES field,
 // where z^4=z+1 and t^2=t+z^3. Each byte is a+b*t in this basis.
@@ -2583,8 +2596,14 @@ inline AesPlanes aes_load_planes(const std::uint8_t* src, std::size_t blocks) no
     return x;
 }
 
+inline std::uint32_t aes_sub_word(std::uint32_t word) noexcept {
+    return static_cast<std::uint32_t>(aes_sub_bytes8(word));
+}
+
+#endif
+
 template<std::size_t KeyBytes>
-void aes_expand_scalar(std::span<std::uint8_t, 240> rk,
+void aes_expand_fallback(std::span<std::uint8_t, 240> rk,
                        std::span<const std::uint8_t, KeyBytes> key) noexcept {
     static_assert(KeyBytes == 16 || KeyBytes == 32);
     constexpr std::size_t rounds = KeyBytes / 4 + 6;
@@ -2598,15 +2617,16 @@ void aes_expand_scalar(std::span<std::uint8_t, 240> rk,
     std::uint32_t t = read_u32_le(rk.data() + KeyBytes - 4);
     for (std::size_t pos = KeyBytes; pos < used; pos += 4) {
         if (pos % KeyBytes == 0) {
-            t = std::rotr(static_cast<std::uint32_t>(aes_sub_bytes8(t)), 8) ^ rcon;
+            t = std::rotr(aes_sub_word(t), 8) ^ rcon;
             rcon = static_cast<std::uint8_t>((rcon << 1) ^ ((rcon & 0x80u) ? 0x1Bu : 0u));
         } else if (KeyBytes == 32 && pos % KeyBytes == 16) {
-            t = static_cast<std::uint32_t>(aes_sub_bytes8(t));
+            t = aes_sub_word(t);
         }
         t ^= read_u32_le(rk.data() + pos - KeyBytes);
         write_u32_le(rk.data() + pos, t);
     }
 
+#if !defined(FSUS_X86_AES_ROUNDS)
     // Transpose up to four complete round keys together. All reads of this
     // group finish before its masks replace the corresponding schedule bytes.
     AesPlanes keys;
@@ -2621,13 +2641,40 @@ void aes_expand_scalar(std::span<std::uint8_t, 240> rk,
         }
     }
     sec::secure_zero(keys.data(), sizeof(keys));
+#endif
 }
 
 // The view is local to a synchronous operation. Its owner holds every round key.
-struct AesGcmScalarView {
+struct AesFallbackView {
     std::span<const std::uint8_t, 240> rk;
     std::uint8_t rounds;
 
+#if defined(FSUS_X86_AES_ROUNDS)
+    void encrypt_blocks(const std::uint8_t* src, std::uint8_t* dst, std::size_t count) const noexcept {
+        const auto round_key = [&](unsigned r) {
+            return _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk.data() + 16 * r));
+        };
+        while (count) {
+            const auto n = std::min<std::size_t>(4, count);
+            __m128i x[4];
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 16));
+                x[i] = _mm_xor_si128(block, round_key(0));
+            }
+            for (unsigned r = 1; r < rounds; ++r) {
+                const auto key = round_key(r);
+                for (std::size_t i = 0; i < n; ++i) x[i] = _mm_aesenc_si128(x[i], key);
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto block = _mm_aesenclast_si128(x[i], round_key(rounds));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 16), block);
+            }
+            src += 16 * n;
+            dst += 16 * n;
+            count -= n;
+        }
+    }
+#else
     // Plane bit 16*b + 4*r + c is row r, column c of block b.
     void encrypt_blocks(const std::uint8_t* src, std::uint8_t* dst, std::size_t count) const noexcept {
         std::array<AesPlanes, 2> scratch;
@@ -2681,6 +2728,7 @@ struct AesGcmScalarView {
         }
         sec::secure_zero(scratch.data(), sizeof(scratch));
     }
+#endif
 
     [[nodiscard]] std::array<std::uint8_t, 16> encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept {
         std::array<std::uint8_t, 16> out;
@@ -2689,13 +2737,22 @@ struct AesGcmScalarView {
     }
 };
 
+#undef FSUS_X86_AES_ROUNDS
+
+__extension__ using GhashWide = unsigned __int128;
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
+inline GhashWide clmul64(std::uint64_t x, std::uint64_t y) noexcept {
+    const auto a = _mm_cvtsi64_si128(std::bit_cast<std::int64_t>(x));
+    const auto b = _mm_cvtsi64_si128(std::bit_cast<std::int64_t>(y));
+    return std::bit_cast<GhashWide>(_mm_clmulepi64_si128(a, b, 0));
+}
+#else
 // Software carry-less product on 64-bit targets. A residue class has
 // one coefficient every four bits. Omit one nibble from x so at most
 // fifteen partial products can meet in any digit of an integer product.
 // Mask off the parity bits before adding the omitted terms over GF(2).
-__extension__ using GhashWide = unsigned __int128;
-
-inline GhashWide clmul64_soft(std::uint64_t x, std::uint64_t y) noexcept {
+inline GhashWide clmul64(std::uint64_t x, std::uint64_t y) noexcept {
     constexpr std::uint64_t stripe = 0x1111111111111111ULL;
     constexpr auto wide = static_cast<GhashWide>(stripe) | (static_cast<GhashWide>(stripe) << 64);
     GhashWide result = 0;
@@ -2715,6 +2772,7 @@ inline GhashWide clmul64_soft(std::uint64_t x, std::uint64_t y) noexcept {
     }
     return result;
 }
+#endif
 
 std::array<std::uint8_t, 16> ghash_mul(const std::array<std::uint8_t, 16>& x, std::span<const std::uint8_t, 16> h) noexcept {
     // In GHASH the first wire bit is the coefficient of x^0.
@@ -2722,9 +2780,9 @@ std::array<std::uint8_t, 16> ghash_mul(const std::array<std::uint8_t, 16>& x, st
     const auto x1 = __builtin_bitreverse64(read_u64_be(x.data() + 8));
     const auto h0 = __builtin_bitreverse64(read_u64_be(h.data()));
     const auto h1 = __builtin_bitreverse64(read_u64_be(h.data() + 8));
-    const auto a = clmul64_soft(x0, h0);
-    const auto b = clmul64_soft(x1, h1);
-    const auto mid = clmul64_soft(x0 ^ x1, h0 ^ h1) ^ a ^ b;
+    const auto a = clmul64(x0, h0);
+    const auto b = clmul64(x1, h1);
+    const auto mid = clmul64(x0 ^ x1, h0 ^ h1) ^ a ^ b;
     const auto lo = a ^ (mid << 64);
     const auto hi = b ^ (mid >> 64);
     // Fold modulo x^128 + x^7 + x^2 + x + 1, then fold the seven
@@ -2743,19 +2801,19 @@ std::array<std::uint8_t, 16> ghash_mul(const std::array<std::uint8_t, 16>& x, st
 // boundaries, including the final TLS content type. GCM-SIV instead
 // starts at the supplied little-endian counter and has no tag prefix.
 template<bool LittleEndian = false>
-struct AesScalarStream {
-    AesGcmScalarView key;
+struct AesCounterStream {
+    AesFallbackView key;
     std::array<std::uint8_t, 16> cb;
     std::array<std::uint8_t, 64> stream;
     std::size_t pos = stream.size();
 
-    AesScalarStream(const AesScalarStream&) = delete;
-    AesScalarStream& operator=(const AesScalarStream&) = delete;
-    AesScalarStream(AesGcmScalarView ks, const std::uint8_t* start) noexcept : key(ks) {
+    AesCounterStream(const AesCounterStream&) = delete;
+    AesCounterStream& operator=(const AesCounterStream&) = delete;
+    AesCounterStream(AesFallbackView ks, const std::uint8_t* start) noexcept : key(ks) {
         std::memcpy(cb.data(), start, 16);
     }
 
-    ~AesScalarStream() {
+    ~AesCounterStream() {
         secure_zero(stream);
         secure_zero(cb);
     }
@@ -2783,17 +2841,17 @@ struct AesScalarStream {
     }
 };
 
-struct SoftwareGcm {
-    AesScalarStream<> ctr;
+struct GcmFallback {
+    AesCounterStream<> ctr;
     std::array<std::uint8_t, 16> mask;
 
-    SoftwareGcm(AesGcmScalarView key, const std::uint8_t* j0) noexcept : ctr(key, j0) {
+    GcmFallback(AesFallbackView key, const std::uint8_t* j0) noexcept : ctr(key, j0) {
         ctr.refill();
         std::memcpy(mask.data(), ctr.stream.data(), mask.size());
         ctr.pos = mask.size();
     }
 
-    ~SoftwareGcm() { secure_zero(mask); }
+    ~GcmFallback() { secure_zero(mask); }
 
     void tag(std::span<const std::uint8_t, 16> h, std::span<const std::uint8_t> aad,
              std::span<const std::uint8_t> ct, std::array<std::uint8_t, 16>& out) const noexcept {
@@ -2828,9 +2886,9 @@ void AesGcmContext::init_aes128(std::span<const std::uint8_t, 16> key) noexcept 
 #elif defined(FSUS_X86_AES_GCM)
     AesGcmX86View::init_aes128(key, rk_.data(), ghash_powers_.data(), true);
 #else
-    aes_expand_scalar(rk_, key);
+    aes_expand_fallback(rk_, key);
     std::array<std::uint8_t, 16> zero_blk{};
-    AesGcmScalarView{rk_, rounds_}.encrypt_blocks(zero_blk.data(), ghash_powers_.data(), 1);
+    AesFallbackView{rk_, rounds_}.encrypt_blocks(zero_blk.data(), ghash_powers_.data(), 1);
 #endif
 }
 
@@ -2841,9 +2899,9 @@ void AesGcmContext::init_aes256(std::span<const std::uint8_t, 32> key) noexcept 
 #elif defined(FSUS_X86_AES_GCM)
     AesGcmX86View::init_aes256(key, rk_.data(), ghash_powers_.data(), true);
 #else
-    aes_expand_scalar(rk_, key);
+    aes_expand_fallback(rk_, key);
     std::array<std::uint8_t, 16> zero_blk{};
-    AesGcmScalarView{rk_, rounds_}.encrypt_blocks(zero_blk.data(), ghash_powers_.data(), 1);
+    AesFallbackView{rk_, rounds_}.encrypt_blocks(zero_blk.data(), ghash_powers_.data(), 1);
 #endif
 }
 
@@ -2854,7 +2912,7 @@ void AesGcmContext::init_aes128_ecb_only(std::span<const std::uint8_t, 16> key) 
 #elif defined(FSUS_X86_AES_GCM)
     AesGcmX86View::init_aes128(key, rk_.data(), ghash_powers_.data(), false);
 #else
-    aes_expand_scalar(rk_, key);
+    aes_expand_fallback(rk_, key);
 #endif
 }
 
@@ -2865,7 +2923,7 @@ void AesGcmContext::init_aes256_ecb_only(std::span<const std::uint8_t, 32> key) 
 #elif defined(FSUS_X86_AES_GCM)
     AesGcmX86View::init_aes256(key, rk_.data(), ghash_powers_.data(), false);
 #else
-    aes_expand_scalar(rk_, key);
+    aes_expand_fallback(rk_, key);
 #endif
 }
 
@@ -2894,7 +2952,7 @@ std::array<std::uint8_t, 16> AesGcmContext::encrypt_block(std::span<const std::u
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
                      gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
 #else
-    const AesGcmScalarView ks{rk_, rounds_};
+    const AesFallbackView ks{rk_, rounds_};
     out = ks.encrypt_block(in);
 #endif
     return out;
@@ -2961,7 +3019,7 @@ void AesGcmContext::encrypt_blocks_ecb(const std::uint8_t* in_blocks, std::uint8
         default: break;
     }
 #else
-    const AesGcmScalarView ks{rk_, rounds_};
+    const AesFallbackView ks{rk_, rounds_};
     ks.encrypt_blocks(in_blocks, out_blocks, nblocks);
 #endif
 }
@@ -3041,7 +3099,7 @@ void AesGcmContext::generate_ctr_be128_blocks(
     write_u64_be(v_inout.data(), hi);
     write_u64_be(v_inout.data() + 8, lo);
 #else
-    const AesGcmScalarView ks{rk_, rounds_};
+    const AesFallbackView ks{rk_, rounds_};
     alignas(16) std::uint8_t ctrs[8 * 16];
     std::size_t done = 0;
     while (done < nblocks) {
@@ -3178,7 +3236,7 @@ void AesGcmContext::xor_ctr_le32(
     if (rounds_ == 14) run_ctr_le32.template operator()<14>();
     else run_ctr_le32.template operator()<10>();
 #else
-    AesScalarStream<true>({rk_, rounds_}, ctr.data()).apply({src, len}, dst);
+    AesCounterStream<true>({rk_, rounds_}, ctr.data()).apply({src, len}, dst);
     sec::secure_zero(ctr);
     return;
 #endif
@@ -3624,7 +3682,7 @@ void AesGcmContext::seal(
     }
     out_tag = gcm.finalize_tag(y, aad.size(), plaintext.size(), j0);
 #else
-    SoftwareGcm gcm({rk_, rounds_}, j0);
+    GcmFallback gcm({rk_, rounds_}, j0);
     gcm.ctr.apply(plaintext, dst_ciphertext);
     gcm.tag(std::span(ghash_powers_).first<16>(), aad, {dst_ciphertext, plaintext.size()}, out_tag);
 #endif
@@ -3713,7 +3771,7 @@ void AesGcmContext::seal_with_trailer(
 
     out_tag = gcm.finalize_tag(y, aad.size(), total_len, j0);
 #else
-    SoftwareGcm gcm({rk_, rounds_}, j0);
+    GcmFallback gcm({rk_, rounds_}, j0);
     std::size_t total = 0;
     for (const auto part : parts) {
         gcm.ctr.apply(part, dst_ciphertext + total);
@@ -3790,7 +3848,7 @@ bool AesGcmContext::open(
     }
     return true;
 #else
-    SoftwareGcm gcm({rk_, rounds_}, j0);
+    GcmFallback gcm({rk_, rounds_}, j0);
     // Never apply the keystream to unauthenticated input.
     std::array<std::uint8_t, 16> expected_tag;
     gcm.tag(std::span(ghash_powers_).first<16>(), aad, ciphertext, expected_tag);
@@ -3824,8 +3882,8 @@ std::array<std::uint8_t, 16> aes128_ecb_block(
     secure_zero(std::span<std::uint8_t>(rk_buf, 176));
 #else
     std::array<std::uint8_t, 240> rk;
-    aes_expand_scalar(rk, key);
-    out = AesGcmScalarView{rk, 10}.encrypt_block(in);
+    aes_expand_fallback(rk, key);
+    out = AesFallbackView{rk, 10}.encrypt_block(in);
     secure_zero(rk);
 #endif
     return out;
@@ -3850,8 +3908,8 @@ std::array<std::uint8_t, 16> aes256_ecb_block(
     secure_zero(std::span<std::uint8_t>(rk_buf, 240));
 #else
     std::array<std::uint8_t, 240> rk;
-    aes_expand_scalar(rk, key);
-    out = AesGcmScalarView{rk, 14}.encrypt_block(in);
+    aes_expand_fallback(rk, key);
+    out = AesFallbackView{rk, 14}.encrypt_block(in);
     secure_zero(rk);
 #endif
     return out;
