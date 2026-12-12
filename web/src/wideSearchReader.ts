@@ -62,7 +62,7 @@ export function createWideSearchReader(
 ) {
   // The reader belongs to one query. Page-sized allocations let any new
   // verified backing reclaim space without evicting other pages or summaries.
-  const weights: (Float64Array<ArrayBuffer> | undefined)[] = []
+  const weights: (Uint16Array<ArrayBuffer> | undefined)[] = []
   let scratchBytes = 0
   function reserveWeights(plan: SearchQueryPlan, page: WideSearchPage) {
     if (weights[page.number - 1]) throw new ProtocolError('Duplicate wide search weight page')

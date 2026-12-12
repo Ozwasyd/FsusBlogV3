@@ -11,6 +11,7 @@ import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from 
 import {
   accumulateGlobalCorpusStats,
   accumulatePageFrequencies,
+  allocateSinglePrefixWeights,
   createGlobalCorpusStats,
   decodeLocalSearchResult,
   finalizeGlobalCorpusStats,
@@ -589,7 +590,7 @@ test('A partial page-frequency cache charges each backing once and leaves a comp
   assert.equal(createVerifiedPageCache(maxVerifiedPageCacheBytes).frequencies, undefined)
   const cache = createVerifiedPageCache(maxVerifiedPageCacheBytes + window.length)
   const cost = pageFrequencyBytes(source[0])
-  cache.bytes = maxVerifiedPageCacheBytes - 2 * cost + 1 // Earlier windows leave space for just one summary.
+  cache.bytes = maxVerifiedPageCacheBytes - cost - 2 // Space for one summary and one packed weight.
   const signal = new AbortController().signal
   let damaged = false
   const { scan, reserveWeights, weightsFor } = createWideSearchReader({
@@ -607,22 +608,21 @@ test('A partial page-frequency cache charges each backing once and leaves a comp
   await scan((bytes, part) => {
     seen.push(part.number)
     const view = reserveWeights(plan, part)
-    if (part === first) {
-      assert.equal(view?.byteLength, 8)
-      assert.throws(() => reserveWeights(plan, first), /Duplicate wide search weight page/)
-    } else assert.equal(view, undefined)
+    assert.equal(view?.byteLength, 2)
+    if (part === first) assert.throws(() => reserveWeights(plan, first), /Duplicate wide search weight page/)
     accumulateGlobalCorpusStats(bytes, plan, createGlobalCorpusStats(), view)
-    if (part === first) assert.equal(weightsFor(part)?.[0], 4.5 * 0.5)
+    assert.equal(weightsFor(part)?.[0], 0x0400)
   })
   assert.deepEqual(seen, [1, 2])
-  // Five bytes of verified frequencies take priority over eight bytes of scratch.
-  assert.equal(weightsFor(first), undefined)
+  // Five bytes of frequencies displace the last two bytes of scratch.
+  assert.equal(weightsFor(first)?.[0], 0x0400)
   assert.equal(weightsFor(last), undefined)
+  assert.equal(reserveWeights(plan, last), undefined)
   assert.equal(cache.pages.size, 0)
   assert.deepEqual([...cache.frequencies!.pages.keys()], [1])
-  assert.equal(cache.bytes, maxVerifiedPageCacheBytes - cost + 1)
+  assert.equal(cache.bytes, maxVerifiedPageCacheBytes - 2)
   await scan((_, part) => seen.push(part.number), new Set([1]))
-  assert.equal(cache.bytes, maxVerifiedPageCacheBytes - cost + 1)
+  assert.equal(cache.bytes, maxVerifiedPageCacheBytes - 2)
   damaged = true
   await assert.rejects(scan(() => assert.fail('unverified page reached consumer')), /page digest/)
   assert.deepEqual(seen, [1, 2, 1])
@@ -657,6 +657,36 @@ test('Global statistics flag all possible scoring pages while counting every doc
     if (query === 'alpha beta gamma') assert.deepEqual(full.map(hit => [hit.id, hit.tier]), [[1, 1]])
     if (query === 'al') assert.deepEqual(full.map(hit => hit.id), [2])
   }
+})
+
+test('Packed prefix counts preserve Float64 scoring and recompute overflowing pages', () => {
+  const plan = planLocalSearchQuery('al')
+  assert.equal(allocateSinglePrefixWeights(plan, 1, 1), undefined)
+  function verify(rows: [number, number][], expected: number[]) {
+    const page = buildSyntheticFspkPage(rows.map(([title, meta], i) => ({
+      id: i + 1, title: 'Alp '.repeat(title) || 'Guide', summary: 'Alp '.repeat(meta % 512),
+      tags: meta >= 1024 ? [0, 1, 2, 3, 4, 5, 6, 7] : meta >= 512 ? [0, 1, 2, 3] : [],
+      length: 2000, views: 0, publishedAt: 1_700_000_000_000,
+    })), [], { tags: Array(8).fill('Alp '.repeat(128)) })
+    validateCorpusPage(page)
+    const packed = allocateSinglePrefixWeights(plan, rows.length, rows.length * 2)
+    assert.ok(packed)
+    const reference = new Float64Array(rows.length)
+    const stats = createGlobalCorpusStats()
+    const baseline = createGlobalCorpusStats()
+    assert.equal(accumulateGlobalCorpusStats(page, plan, stats, packed),
+      accumulateGlobalCorpusStats(page, plan, baseline, reference))
+    assert.deepEqual([...packed], expected)
+    assert.deepEqual([...reference], rows.map(([t, m]) => t * (4.5 * 0.5) + m * (2.2 * 0.25)))
+    finalizeGlobalCorpusStats(stats)
+    finalizeGlobalCorpusStats(baseline)
+    assert.deepEqual(stats, baseline)
+    const full = scoreAdmittedCorpusPageGlobal(page, plan, baseline, reference)
+    assert.deepEqual(scoreAdmittedCorpusPageGlobal(page, plan, stats, packed), full)
+    assert.deepEqual(scoreAdmittedCorpusPageGlobal(page, plan, stats), full)
+  }
+  verify([[0, 0], [0, 3], [2, 7], [16, 255], [63, 1022], [0, 1023]], [0, 3, 0x0807, 0x40ff, 0xfffe, 0x03ff])
+  verify([[1, 1], [0, 1024], [64, 0], [63, 1023]], [0x0401, 0xffff, 0xffff, 0xffff])
 })
 
 test('Global short prefixes count shared metadata and preserve mixed-script ranking across FSPK pages', () => {
@@ -720,13 +750,13 @@ test('cold wide search seals only pinned pages and reuses admission after query 
   view.setInt32(16, titles.length, true)
   let offset = 0
   const pages = titles.map((title, i) => {
-    // The cacheable prefix leaves 32 bytes. Five Float64 weights would cost 40 bytes.
+    // Eight bytes remain after four raw pages. The last summary needs five bytes.
     const bytes = buildSyntheticFspkPage([
       { id: i + 1, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 },
     ], i === 4 ? [{
       hash: hashTerm32('gamma'), idf: 1,
       postings: [{ docId: i + 1, titleBucket: 1, metaBucket: 0, bodyBucket: 0, positions: [] }],
-    }] : [], { minimumBytes: i === 4 ? 1024 * 1024 : 8 * 1024 * 1024 - 8 })
+    }] : [], { minimumBytes: i === 4 ? 1024 * 1024 : 8 * 1024 * 1024 - (i === 3 ? 8 : 0) })
     const sha = crypto.createHash('sha256').update(bytes).digest()
     const at = L.SearchWideManifestHeaderSize + i * L.SearchWideManifestPageRecordSize
     view.setInt32(at, i + 1, true)
@@ -815,7 +845,7 @@ test('cold wide search seals only pinned pages and reuses admission after query 
       const hit = await wide.search('gamma', 1, 10, live)
       if (!hit) throw new Error('Missing cached-frequency hit')
       const materialized = readBytes > beforeHit
-      // Only the first three pages fit weight scratch. Score the first and
+      // Only the first page fits weight scratch. Score the first and
       // fourth pages together, once with saved weights and once recomputed.
       const beforeDelta = readBytes
       const delta = await wide.search('de', 1, 10, live)

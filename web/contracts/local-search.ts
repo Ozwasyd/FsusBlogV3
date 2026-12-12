@@ -1319,14 +1319,21 @@ function collectPlanHashes(plan: SearchQueryPlan): { hashes: number[]; shortPref
   return result;
 }
 
+type PrefixWeights = Float64Array<ArrayBuffer> | Uint16Array<ArrayBuffer>;
+// Titles are limited to 256 bytes. Summaries and taxonomy names share the larger field.
+const prefixMetaBits = 10;
+const prefixMetaMask = (1 << prefixMetaBits) - 1;
+const prefixOverflow = 0xffff;
+const prefixWeight = (title: number, meta: number) => title * (4.5 * 0.5) + meta * (2.2 * 0.25);
+
 export function allocateSinglePrefixWeights(
   plan: SearchQueryPlan,
   documentCount: number,
   remainingBytes: number,
-): Float64Array<ArrayBuffer> | undefined {
-  if (documentCount === 0 || documentCount * Float64Array.BYTES_PER_ELEMENT > remainingBytes ||
+): Uint16Array<ArrayBuffer> | undefined {
+  if (documentCount === 0 || documentCount * Uint16Array.BYTES_PER_ELEMENT > remainingBytes ||
     collectPlanHashes(plan).shortPrefixes.length !== 1) return undefined;
-  return new Float64Array(documentCount);
+  return new Uint16Array(documentCount);
 }
 
 // Corpus admission has already validated the full document. Prefix scoring only needs its metadata text.
@@ -1334,13 +1341,14 @@ function shortPrefixWeights(
   b: ByteView,
   header: ReturnType<typeof readShardHeader>,
   prefixes: readonly string[],
-  output?: Float64Array<ArrayBuffer>,
-): Float64Array<ArrayBuffer> {
+  output?: PrefixWeights,
+): PrefixWeights {
   const { docCount, categoryCount, tagCount, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt } = header;
   const pCount = prefixes.length;
   const length = pCount * docCount;
   if (output) requireWire(output.length === length, 'short prefix weight count');
   const weights = output ?? new Float64Array(length);
+  const pack = weights instanceof Uint16Array;
   const dictionaryCounts = new Map<number, Uint32Array>();
   const titleHits = new Uint32Array(pCount);
   const metaHits = new Uint32Array(pCount);
@@ -1383,7 +1391,11 @@ function shortPrefixWeights(
     }
 
     for (let i = 0; i < pCount; i++) {
-      weights[i * docCount + row] = titleHits[i] * (4.5 * 0.5) + metaHits[i] * (2.2 * 0.25);
+      // Preserve integer counts for the exact same Float64 arithmetic in Pass 2.
+      const t = titleHits[i], m = metaHits[i];
+      weights[i * docCount + row] = pack
+        ? (t >= 64 || m > prefixMetaMask ? prefixOverflow : (t << prefixMetaBits) | m)
+        : prefixWeight(t, m);
     }
   }
   return weights;
@@ -1455,7 +1467,7 @@ export function accumulateGlobalCorpusStats(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
-  prefixWeights?: Float64Array<ArrayBuffer>,
+  prefixWeights?: PrefixWeights,
 ): boolean {
   // Zero-copy JS ByteView scan directly on shardBytes: avoids copying every multi-MB shard into Wasm
   // linear memory in Pass 1 (only ~docCount u32 reads + ~hashes.length binary searches = ~2 us vs ~1 ms memcpy!).
@@ -1739,7 +1751,7 @@ export function scoreAdmittedCorpusPageGlobal(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
-  prefixWeights?: Float64Array<ArrayBuffer>,
+  prefixWeights?: PrefixWeights,
 ): AdmittedHit[] {
   if (plan.isEmpty || plan.isOverlongExactIdentifier || stats.totalDocs === 0) return [];
   const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
@@ -1822,8 +1834,11 @@ export function scoreAdmittedCorpusPageGlobal(
     }
   }
 
-  const shortPrefixWeightsByPrefix = new Map<string, Float64Array>();
+  const shortPrefixWeightsByPrefix = new Map<string, PrefixWeights>();
   if (shortPrefixes.length > 0) {
+    // The sentinel (including the pair 63, 1023) is a positive hit for DF.
+    // Recompute the page for scoring instead of rounding or saturating any count.
+    if (prefixWeights instanceof Uint16Array && prefixWeights.includes(prefixOverflow)) prefixWeights = undefined;
     const allWeights = prefixWeights ?? shortPrefixWeights(b, header, shortPrefixes);
     for (let i = 0; i < shortPrefixes.length; i++) {
       const weights = allWeights.subarray(i * docCount, (i + 1) * docCount);
@@ -1952,7 +1967,8 @@ export function scoreAdmittedCorpusPageGlobal(
           const w = cc.shortWeights[row] ?? 0;
           if (w > 0) {
             matched = true;
-            weightedTf = w;
+            weightedTf = cc.shortWeights instanceof Uint16Array
+              ? prefixWeight(w >>> prefixMetaBits, w & prefixMetaMask) : w;
             usedShortPrefixOnly = true;
           }
         }
