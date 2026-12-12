@@ -154,7 +154,7 @@ def cmd_e2e(args: argparse.Namespace, *, tier_override: str | None = None, defau
     return _run(cmd, env=env, label=f"PG 18 E2E suite (tier={tier})")
 
 
-NATIVE_BENCHMARKS = ("micro", "transport", "http1", "h2-upload", "http3", "h3-udp", "h3-udp-upload", "crc16", "aeds", "aead", "worker-queue", "handoff", "handoff-idle", "tls-fairness", "quic", "quic-reorder")
+NATIVE_BENCHMARKS = ("micro", "transport", "http1", "h2-upload", "http3", "h3-udp", "h3-udp-upload", "crc16", "aeds", "sha2", "aead", "worker-queue", "handoff", "handoff-idle", "tls-fairness", "quic", "quic-reorder")
 HTTP_BENCHMARKS = ("http-protocols", "mixed-arrivals")
 BENCHMARK_SUITES = (*NATIVE_BENCHMARKS, "pg-explain", *HTTP_BENCHMARKS)
 

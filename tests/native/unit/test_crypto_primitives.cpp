@@ -91,6 +91,31 @@ void test_low_level_primitives_and_crypto() {
     st_sha.update(std::span<const std::uint8_t>(big.data() + 4233, big.size() - 4233));
     check(st_sha.finalize() == crypto::Sha256::hash(big), "SHA-256 hardware streaming parity");
 
+    // FIPS 180-4 vectors at the SHA-384/512 two-block padding boundary.
+    constexpr std::string_view sha_long =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+        "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    static_assert(sha_long.size() == 112);
+    check(to_lower_hex(crypto::Sha384::hash(as_bytes(sha_long))) ==
+              "09330c33f71147e83d192fc782cd1b4753111b173b3b05d2"
+              "2fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039", "SHA-384 NIST vector");
+    check(to_lower_hex(crypto::Sha512::hash(as_bytes(sha_long))) ==
+              "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+              "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909", "SHA-512 NIST vector");
+    const auto check_repeated_blocks = []<class Hash>(std::string_view expected) {
+        // NIST's million-'a' vector exercises multiple blocks per update and buffered tails.
+        const std::string chunk(1000, 'a');
+        Hash hash;
+        for (int i = 0; i < 1000; ++i) hash.update(chunk);
+        check(to_lower_hex(hash.finalize()) == expected, "SHA million-'a' NIST vector");
+    };
+    check_repeated_blocks.operator()<crypto::Sha384>(
+        "9d0e1809716474cb086e834e310a4a1ced149e9c00f24852"
+        "7972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985");
+    check_repeated_blocks.operator()<crypto::Sha512>(
+        "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb"
+        "de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b");
+
     const auto check_empty_update = []<class Hash>() {
         Hash state;
         const std::span<const std::uint8_t> empty;
@@ -109,6 +134,23 @@ void test_low_level_primitives_and_crypto() {
     auto pbk = crypto::pbkdf2_hmac_sha256(as_bytes("password"), as_bytes("salt"), 4096);
     check(to_lower_hex(pbk) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
           "Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector");
+
+    // FIPS 197 Appendix C and NIST SP 800-38D AES-128-GCM cases 1 and 2.
+    {
+        std::array<std::uint8_t, 32> key{};
+        std::array<std::uint8_t, 16> block{}, tag{};
+        const std::array<std::uint8_t, 12> iv{};
+        const auto short_key = std::span(key).first<16>();
+        const auto empty = crypto::aes128_gcm_seal(short_key, iv, {}, {}, tag);
+        check(empty.empty() && to_lower_hex(tag) == "58e2fccefa7e3061367f1d57a4e7455a", "Empty AES-128-GCM");
+        auto ct = crypto::aes128_gcm_seal(short_key, iv, block, {}, tag);
+        check(to_lower_hex(ct) == "0388dace60b6a392f328c2b971b2fe78" &&
+              to_lower_hex(tag) == "ab6e47d42cec13bdf53a67b21257bddf", "AES-128-GCM one block");
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i);
+        for (std::size_t i = 0; i < block.size(); ++i) block[i] = static_cast<std::uint8_t>(i * 17);
+        check(to_lower_hex(crypto::aes256_ecb_block(key, block)) == "8ea2b7ca516745bfeafc49904b496089",
+              "FIPS 197 AES-256 encryption");
+    }
 
     // Official NIST SP 800-38D AES-256-GCM Test Cases 13..16 + OpenSSL 3 cross-verified 137B/73B multi-block vector!
     auto check_gcm_vec = [&](std::string_view k_hex, std::string_view iv_hex, std::string_view pt_hex,
@@ -210,6 +252,60 @@ void test_low_level_primitives_and_crypto() {
             check(!ctx256.open(iv, aad_sub, ct_copy, bad_tag, ct_copy.data()) && ct_copy == ct,
                   "AesGcmContext in-place open leaves buffer untouched on tag mismatch");
         }
+    }
+
+    // OpenSSL reference digests of concatenated ciphertexts and tags for
+    // every residual length in the 128-byte and 256-byte AES-GCM loops.
+    {
+        std::array<std::uint8_t, 32> fixed_key{};
+        for (std::size_t i = 0; i < fixed_key.size(); ++i) fixed_key[i] = static_cast<std::uint8_t>(i);
+        const auto input = std::span<const std::uint8_t>(big);
+        auto check_lengths = [&](crypto::AesGcmContext& context, std::string_view expected) {
+            crypto::Sha256 digest;
+            std::array<std::uint8_t, 12> nonce{};
+            std::array<std::uint8_t, 16> tag{};
+            std::array<std::uint8_t, 769> cipher{}, plain{};
+            for (std::size_t n = 128; n < 768; ++n) {
+                write_u32_be(nonce.data() + 8, static_cast<std::uint32_t>(n));
+                auto src = input.subspan(3, n);
+                auto auth = input.subspan(1000, n % 69);
+                auto ct = std::span(cipher).subspan(1, n);
+                auto dst = std::span(plain).subspan(1, n);
+                cipher[0] = cipher[n + 1] = plain[0] = plain[n + 1] = 0xA5;
+                context.seal(nonce, auth, src, ct.data(), tag);
+                digest.update(ct);
+                digest.update(tag);
+                check(context.open(nonce, auth, ct, tag, dst.data()) && std::ranges::equal(src, dst),
+                      "AES-GCM unaligned plaintext matches");
+                if (n >= 512) {
+                    // QUIC overwrites its packet in place. TLS continues from
+                    // the counter and GHASH state of a split first block.
+                    std::array<std::uint8_t, 16> other{};
+                    context.seal(nonce, auth, dst, dst.data(), other);
+                    check(other == tag && std::ranges::equal(ct, dst), "In-place GCM seal matches reference");
+                    other[n % 16] ^= 1;
+                    check(!context.open(nonce, auth, dst, other, dst.data()) && std::ranges::equal(ct, dst),
+                          "Rejected in-place open preserves ciphertext");
+                    check(context.open(nonce, auth, dst, tag, dst.data()) && std::ranges::equal(src, dst),
+                          "Authenticated in-place open restores plaintext");
+                    const std::array parts{src.first(3), src.subspan(3, n - 4)};
+                    context.seal_with_trailer(nonce, auth, parts, src.back(), dst.data(), other);
+                    check(other == tag && std::ranges::equal(ct, dst), "Split GCM seal and trailer match reference");
+                }
+                tag[n % 16] ^= 1;
+                check(!context.open(nonce, auth, ct, tag, dst.data()) &&
+                      std::ranges::all_of(dst, [](auto b) { return b == 0; }), "AES-GCM rejected plaintext wiped");
+                check(cipher[0] == 0xA5 && cipher[n + 1] == 0xA5 && plain[0] == 0xA5 && plain[n + 1] == 0xA5,
+                      "AES-GCM respects unaligned output bounds");
+            }
+            check(to_lower_hex(digest.finalize()) == expected, "AES-GCM reference length sweep");
+            context.wipe();
+        };
+        crypto::AesGcmContext ctx;
+        ctx.init_aes128(std::span(fixed_key).first<16>());
+        check_lengths(ctx, "a68177b3f9e8b6f743afec912d8d74261604da6b47a790b5b3f2a41fa9994919");
+        ctx.init_aes256(fixed_key);
+        check_lengths(ctx, "893b8066b239354c46a4b7c1aa1b88021c8e5e50ae8afb02733cf25c6cbda1ab");
     }
 
     // JSON SIMD fast-path parse/stringify, escapes, from_chars/to_chars numbers, and >=16-key duplicate detection

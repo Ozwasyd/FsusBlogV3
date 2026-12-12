@@ -1003,6 +1003,38 @@ void run_http3_benchmarks() {
     }
 }
 
+// Time complete one-shot hashes, including padding and finalization.
+// Check complete digests during warmup. Rotate the input offset across 64 bytes.
+void run_sha2_benchmarks() {
+    std::vector<std::uint8_t> storage(1048576 + 64);
+    for (std::size_t i = 0; i < storage.size(); ++i)
+        storage[i] = static_cast<std::uint8_t>(i * 29 + i / 257 + 19);
+    const std::span<const std::uint8_t> input(storage);
+    auto measure = [&]<class Hash>(std::string_view algorithm) {
+        for (const std::size_t size : {32, 48, 111, 112, 128, 240, 1024, 4096, 16384, 1048576}) {
+            const std::size_t count = std::max<std::size_t>(16, 16 * 1048576 / (size + 128));
+            std::uint32_t checksum = 0;
+            for (std::size_t i = 0; i < 16; ++i) {
+                const auto data = input.subspan(i, size);
+                Hash streaming;
+                streaming.update(data.first(size / 3));
+                streaming.update(data.subspan(size / 3));
+                if (Hash::hash(data) != streaming.finalize()) throw std::runtime_error("SHA streaming mismatch");
+            }
+            const auto start = monotonic_ns();
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto digest = Hash::hash(input.subspan(i & 63, size));
+                checksum += digest[i % digest.size()];
+            }
+            const auto ns = static_cast<double>(monotonic_ns() - start) / count;
+            std::cout << std::format("{} bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+                algorithm, size, count, ns, 1e9 * size / (ns * 1048576.0), checksum);
+        }
+    };
+    measure.operator()<crypto::Sha384>("SHA-384");
+    measure.operator()<crypto::Sha512>("SHA-512");
+}
+
 // Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
 void run_aead_benchmarks() {
     using Byte = std::uint8_t;
@@ -1708,6 +1740,10 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--handoff-idle") {
             run_handoff_benchmarks<true>();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--sha2") {
+            run_sha2_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--aead") {

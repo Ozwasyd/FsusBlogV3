@@ -277,7 +277,7 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         const __m128i lo_new_ = _mm_add_epi64(_mm256_castsi256_si128(base_), SHA512_SIGMA1_128(w_m2_m1_)); \
         const __m128i hi_new_ = _mm_add_epi64(_mm256_extracti128_si256(base_, 1), SHA512_SIGMA1_128(lo_new_)); \
         (wm16) = _mm256_set_m128i(hi_new_, lo_new_); \
-        _mm256_store_si256(reinterpret_cast<__m256i*>(wk + (idx)), \
+        _mm256_store_si256(reinterpret_cast<__m256i*>(wk + ((idx) & 15)), \
             _mm256_add_epi64((wm16), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + (idx))))); \
     } while (0)
 #define SHA512_RND_AVX2(ra, rb, rc, rd, re, rf, rg, rh, wki) do { \
@@ -294,7 +294,7 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
         8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
 
-    alignas(32) std::uint64_t wk[80];
+    alignas(32) std::uint64_t wk[16];
     for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
         __m256i w0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 0)), bswap64);
         __m256i w1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32)), bswap64);
@@ -306,15 +306,32 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         _mm256_store_si256(reinterpret_cast<__m256i*>(wk + 8),  _mm256_add_epi64(w2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + 8))));
         _mm256_store_si256(reinterpret_cast<__m256i*>(wk + 12), _mm256_add_epi64(w3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + 12))));
 
-        for (std::size_t r = 16; r < 80; r += 16) {
-            SHA512_SCHED4_AVX2(w0, w1, w2, w3, r + 0);
-            SHA512_SCHED4_AVX2(w1, w2, w3, w0, r + 4);
-            SHA512_SCHED4_AVX2(w2, w3, w0, w1, r + 8);
-            SHA512_SCHED4_AVX2(w3, w0, w1, w2, r + 12);
-        }
-
         auto [a, b, c, d, e, f, g, h] = st;
-        for (std::size_t r = 0; r < 80; r += 8) {
+        // The integer rounds and vector schedule are independent. Consume
+        // four words from the ring before writing the next four W + K sums.
+        for (std::size_t r = 0; r < 64; r += 16) {
+            SHA512_RND_AVX2(a, b, c, d, e, f, g, h, wk[0]);
+            SHA512_RND_AVX2(h, a, b, c, d, e, f, g, wk[1]);
+            SHA512_RND_AVX2(g, h, a, b, c, d, e, f, wk[2]);
+            SHA512_RND_AVX2(f, g, h, a, b, c, d, e, wk[3]);
+            SHA512_SCHED4_AVX2(w0, w1, w2, w3, r + 16);
+            SHA512_RND_AVX2(e, f, g, h, a, b, c, d, wk[4]);
+            SHA512_RND_AVX2(d, e, f, g, h, a, b, c, wk[5]);
+            SHA512_RND_AVX2(c, d, e, f, g, h, a, b, wk[6]);
+            SHA512_RND_AVX2(b, c, d, e, f, g, h, a, wk[7]);
+            SHA512_SCHED4_AVX2(w1, w2, w3, w0, r + 20);
+            SHA512_RND_AVX2(a, b, c, d, e, f, g, h, wk[8]);
+            SHA512_RND_AVX2(h, a, b, c, d, e, f, g, wk[9]);
+            SHA512_RND_AVX2(g, h, a, b, c, d, e, f, wk[10]);
+            SHA512_RND_AVX2(f, g, h, a, b, c, d, e, wk[11]);
+            SHA512_SCHED4_AVX2(w2, w3, w0, w1, r + 24);
+            SHA512_RND_AVX2(e, f, g, h, a, b, c, d, wk[12]);
+            SHA512_RND_AVX2(d, e, f, g, h, a, b, c, wk[13]);
+            SHA512_RND_AVX2(c, d, e, f, g, h, a, b, wk[14]);
+            SHA512_RND_AVX2(b, c, d, e, f, g, h, a, wk[15]);
+            SHA512_SCHED4_AVX2(w3, w0, w1, w2, r + 28);
+        }
+        for (std::size_t r = 0; r < 16; r += 8) {
             SHA512_RND_AVX2(a, b, c, d, e, f, g, h, wk[r + 0]);
             SHA512_RND_AVX2(h, a, b, c, d, e, f, g, wk[r + 1]);
             SHA512_RND_AVX2(g, h, a, b, c, d, e, f, wk[r + 2]);
@@ -1132,11 +1149,12 @@ std::vector<std::uint8_t> hkdf_sha256(
 //   zero SIMD<->GPR fmov bounces, single memory pass on seal)
 // - x86_64 AES-NI + PCLMULQDQ: hardware AESKEYGENASSIST + 4-block stitched CTR
 //   + 4-way aggregated Karatsuba Montgomery PCLMULQDQ GHASH (1 reduction/64B)
-// - Portable constant-time scalar fallback for all other targets
+// - Portable scalar fallback with a table-based AES S-box
 // ============================================================================
 namespace {
 
-#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)) && !((defined(__x86_64__) || defined(_M_X64)) && defined(__AES__))
+#if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)) && \
+    !((defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__))
 constexpr std::array<std::uint8_t, 256> AesSbox = {
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
     0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
@@ -2295,8 +2313,7 @@ struct AesGcmX86View {
         }
 
         const auto* keys = rk;
-        std::size_t off = 0;
-        for (; src.size() - off >= 256; off += 256) {
+        for (; src.size() >= 256; src = src.subspan(256), dst += 256) {
             __m512i block[4];
             const auto initial = _mm512_broadcast_i32x4(keys[0]);
             for (int i = 0; i < 4; ++i) {
@@ -2310,9 +2327,9 @@ struct AesGcmX86View {
             }
             const auto last = _mm512_broadcast_i32x4(keys[Rounds]);
             for (int i = 0; i < 4; ++i) {
-                const auto in = _mm512_loadu_si512(src.data() + off + 64 * i);
+                const auto in = _mm512_loadu_si512(src.data() + 64 * i);
                 const auto out = _mm512_xor_si512(in, _mm512_aesenclast_epi128(block[i], last));
-                _mm512_storeu_si512(dst + off + 64 * i, out);
+                _mm512_storeu_si512(dst + 64 * i, out);
                 if constexpr (Mode != GcmMode::CtrOnly) {
                     const auto ct = Mode == GcmMode::OpenHashSrc ? in : out;
                     block[i] = _mm512_shuffle_epi8(ct, _mm512_broadcast_i32x4(bswap16_mask()));
@@ -2341,11 +2358,81 @@ struct AesGcmX86View {
                            xor_lanes(_mm512_clmulepi64_epi128(acc, powers, 0x11)),
                            xor_lanes(_mm512_clmulepi64_epi128(cross512(acc), cross512(powers), 0x00)));
         }
-        if (off == src.size()) return y;
+        if (src.empty()) return y;
+        // Existing fast paths handle one block and multiples of four.
+        // Avoid cascading through narrower loops for irregular tails.
+        if constexpr (Mode != GcmMode::CtrOnly) {
+            const auto n = src.size();
+            if (n != 16 && (n & 63) != 0) {
+                return gctr_vaes_tail(base, src, dst, y, Mode == GcmMode::OpenHashSrc);
+            }
+        }
         alignas(16) std::uint8_t next[16];
         const auto ctr = _mm_sub_epi32(_mm512_castsi512_si128(base), _mm_set_epi32(1, 0, 0, 0));
         _mm_store_si128(reinterpret_cast<__m128i*>(next), _mm_shuffle_epi8(ctr, swap_ctr));
-        return gctr_8way_vaes_stitched<Mode, Rounds>(next, src.subspan(off), dst + off, y);
+        return gctr_8way_vaes_stitched<Mode, Rounds>(next, src, dst, y);
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq"), noinline))
+    __m128i gctr_vaes_tail(
+        __m512i base, std::span<const std::uint8_t> src,
+        std::uint8_t* dst, __m128i y, bool opening) const noexcept {
+        const auto swap_ctr = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        const auto swap = _mm512_broadcast_i32x4(swap_ctr);
+        const auto step = _mm512_broadcast_i32x4(_mm_set_epi32(4, 0, 0, 0));
+        std::size_t off = 0;
+        // Up to 255 bytes need at most two batches of eight
+        // blocks. Keep these in VAES registers, masking the final load and
+        // store. A partial block is zero-padded only for authentication.
+        while (off < src.size()) {
+            const auto n = std::min<std::size_t>(128, src.size() - off);
+            // Each shift count is in [0, 63]. Form the second address only
+            // when there is at least one byte beyond the first vector.
+            const auto k0 = ~std::uint64_t{0} >> (64 - std::min<std::size_t>(n, 64));
+            auto s0 = _mm512_xor_si512(_mm512_shuffle_epi8(base, swap), _mm512_broadcast_i32x4(rk[0]));
+            base = _mm512_add_epi32(base, step);
+            auto s1 = _mm512_xor_si512(_mm512_shuffle_epi8(base, swap), _mm512_broadcast_i32x4(rk[0]));
+            base = _mm512_add_epi32(base, step);
+            for (int round = 1; round < rounds; ++round) {
+                const auto key = _mm512_broadcast_i32x4(rk[round]);
+                s0 = _mm512_aesenc_epi128(s0, key);
+                s1 = _mm512_aesenc_epi128(s1, key);
+            }
+            const auto last = _mm512_broadcast_i32x4(rk[rounds]);
+            const auto in0 = _mm512_maskz_loadu_epi8(k0, src.data() + off);
+            const auto out0 = _mm512_xor_si512(in0, _mm512_aesenclast_epi128(s0, last));
+            _mm512_mask_storeu_epi8(dst + off, k0, out0);
+            s0 = opening ? in0 : _mm512_maskz_mov_epi8(k0, out0);
+            if (n > 64) {
+                const auto k1 = ~std::uint64_t{0} >> (128 - n);
+                const auto in1 = _mm512_maskz_loadu_epi8(k1, src.data() + off + 64);
+                const auto out1 = _mm512_xor_si512(in1, _mm512_aesenclast_epi128(s1, last));
+                _mm512_mask_storeu_epi8(dst + off + 64, k1, out1);
+                s1 = opening ? in1 : _mm512_maskz_mov_epi8(k1, out1);
+            } else {
+                s1 = _mm512_setzero_si512();
+            }
+            const auto bswap = _mm512_broadcast_i32x4(bswap16_mask());
+            const auto a = _mm512_xor_si512(_mm512_shuffle_epi8(s0, bswap), _mm512_zextsi128_si512(y));
+            const auto b = _mm512_shuffle_epi8(s1, bswap);
+            // For m = ceil(n/16), weight the blocks by H^m through H.
+            // Permute whole 128-bit pairs. Extra lanes have zero input.
+            const auto start = _mm512_set1_epi64(static_cast<long long>((n - 1) / 16 * 2));
+            const auto idx = _mm512_add_epi64(start, _mm512_setr_epi64(0, 1, -2, -1, -4, -3, -6, -5));
+            const auto low = _mm512_loadu_si512(hp);
+            const auto high = _mm512_loadu_si512(hp + 4);
+            const auto ha = _mm512_permutex2var_epi64(low, idx, high);
+            // Swap the source vectors for the second four powers, which
+            // subtracts eight modulo sixteen from each 64-bit lane index.
+            const auto hb = _mm512_permutex2var_epi64(high, idx, low);
+            const auto lo = _mm512_xor_si512(_mm512_clmulepi64_epi128(a, ha, 0x00), _mm512_clmulepi64_epi128(b, hb, 0x00));
+            const auto hi = _mm512_xor_si512(_mm512_clmulepi64_epi128(a, ha, 0x11), _mm512_clmulepi64_epi128(b, hb, 0x11));
+            const auto mid = _mm512_xor_si512(_mm512_clmulepi64_epi128(cross512(a), cross512(ha), 0x00),
+                                              _mm512_clmulepi64_epi128(cross512(b), cross512(hb), 0x00));
+            y = reduce_256(xor_lanes(lo), xor_lanes(hi), xor_lanes(mid));
+            off += n;
+        }
+        return y;
     }
 #endif
 
@@ -3474,9 +3561,11 @@ bool AesGcmContext::open(
     alignas(16) std::uint8_t j0[16]{};
     std::memcpy(j0, nonce.data(), 12);
     j0[15] = 1;
+    // The input and output may belong to unrelated allocations.
+    constexpr std::less_equal<const std::uint8_t*> before{};
     const bool disjoint = ciphertext.empty() ||
-        (dst_plaintext + ciphertext.size() <= ciphertext.data()) ||
-        (ciphertext.data() + ciphertext.size() <= dst_plaintext);
+        before(dst_plaintext + ciphertext.size(), ciphertext.data()) ||
+        before(ciphertext.data() + ciphertext.size(), dst_plaintext);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
     const AesGcmArm64View gcm{
         reinterpret_cast<const uint8x16_t*>(rk_.data()),
