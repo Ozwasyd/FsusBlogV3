@@ -5,7 +5,7 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
 import lexicon from '../../contracts/search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
-import { fspkScorePageWasm, withFspkScorePageWasm } from './wasm-accel.ts';
+import { fspkScorePageWasm, prepareFspkPrefixesWasm, withFspkScorePageWasm } from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -119,16 +119,17 @@ function coordinates(bytes: ByteView, offset: number) {
   return { revision, revisionNo, publication, publicationNo };
 }
 
-function text(bytes: ByteView, start: number, offset: number, length: number, end: number, limit: number) {
+function textBytes(bytes: ByteView, start: number, offset: number, length: number, end: number, limit: number) {
   requireWire(length <= limit && start + offset + length <= end, 'string slice');
-  return decodeUtf8(bytes.sub(start + offset, start + offset + length));
+  return bytes.sub(start + offset, start + offset + length);
+}
+
+function text(bytes: ByteView, start: number, offset: number, length: number, end: number, limit: number) {
+  return decodeUtf8(textBytes(bytes, start, offset, length, end, limit));
 }
 
 function isAsciiString(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) >= 0x80) return false;
-  }
-  return true;
+  return !nonAsciiMetadata.test(value);
 }
 
 function requireNormalizedQuery(query: string): string {
@@ -167,18 +168,135 @@ export function searchShortAsciiPrefixes(query: string): readonly string[] {
 const isAsciiLower = (c: number) => c >= 97 && c <= 122;
 const isAsciiUpper = (c: number) => c >= 65 && c <= 90;
 const isAsciiDigit = (c: number) => c >= 48 && c <= 57;
-const isAsciiWord = (c: number) => isAsciiLower(c) || isAsciiUpper(c) || isAsciiDigit(c);
+
+// Zero marks a separator. Digits and both letter cases share 36 indices.
+const prefixStride = 37;
+const prefixCode = new Uint8Array(128);
+for (let i = 0; i < 10; i++) prefixCode[48 + i] = i + 1;
+for (let i = 0; i < 26; i++) prefixCode[65 + i] = prefixCode[97 + i] = i + 11;
+
+const isAsciiWord = (c: number) => c < 128 && prefixCode[c] !== 0;
 const lowerAscii = (c: number) => isAsciiUpper(c) ? c + 32 : c;
 
-function isSubwordBoundary(value: string, end: number, index: number): boolean {
-  const prev = value.charCodeAt(index - 1), curr = value.charCodeAt(index);
-  return isAsciiDigit(prev) !== isAsciiDigit(curr) || isAsciiLower(prev) && isAsciiUpper(curr) ||
-    isAsciiUpper(prev) && isAsciiUpper(curr) && index + 1 < end && isAsciiLower(value.charCodeAt(index + 1));
+// At a word start, a prefix may cross subwords. For an interior start, both
+// the prefix and at least one following character must fit in a single subword.
+// The caller has checked the prefix, the preceding character and the one after it.
+function insidePrefix(value: string, at: number, after: number): boolean {
+  const prev = value.charCodeAt(at - 1), first = value.charCodeAt(at);
+  if (isAsciiDigit(first)) {
+    if (isAsciiDigit(prev)) return false;
+    for (let i = at + 1; i <= after; i++) if (!isAsciiDigit(value.charCodeAt(i))) return false;
+    return true;
+  }
+  if (isAsciiLower(first)) {
+    if (!isAsciiDigit(prev)) return false;
+  } else if (!isAsciiLower(value.charCodeAt(at + 1))) {
+    // Acronyms end before a capital followed by lowercase.
+    if (isAsciiUpper(prev) || (after + 1 < value.length && isAsciiLower(value.charCodeAt(after + 1)))) return false;
+    for (let i = at + 1; i <= after; i++) if (!isAsciiUpper(value.charCodeAt(i))) return false;
+    return true;
+  }
+  for (let i = at + 1; i <= after; i++) if (!isAsciiLower(value.charCodeAt(i))) return false;
+  return true;
 }
 
-function startsWithLowerAscii(value: string, at: number, prefix: string): boolean {
-  for (let i = 0; i < prefix.length; i++) if (lowerAscii(value.charCodeAt(at + i)) !== prefix.charCodeAt(i)) return false;
-  return true;
+const nonAsciiMetadata = /[^\x00-\x7f]/;
+const asciiPrefix = /^[a-z0-9]+$/;
+
+// Probe possible starts in one pass, preserving original case for subword boundaries.
+// Only letters can use the case bit. Folding digits would also match control characters.
+function countNormalizedPrefix(value: string, prefix: string): number {
+  if (!asciiPrefix.test(prefix)) return 0;
+  const first = prefix.charCodeAt(0);
+  const mask = isAsciiLower(first) ? 0x20 : 0;
+  const second = prefix.length > 1 ? prefix.charCodeAt(1) : 0;
+  const secondMask = isAsciiLower(second) ? 0x20 : 0;
+  const end = value.length - prefix.length;
+  let hits = 0;
+  candidate: for (let at = 0; at < end; at++) {
+    const c = value.charCodeAt(at);
+    if ((c | mask) !== first) continue;
+    // Skip positions inside runs before comparing the rest of the prefix.
+    if (at) {
+      const before = value.charCodeAt(at - 1);
+      if (c === first) {
+        if (mask ? isAsciiLower(before | 32) : isAsciiDigit(before)) continue;
+      } else if (isAsciiUpper(before) && !isAsciiLower(value.charCodeAt(at + 1))) continue;
+    }
+    if (second && (value.charCodeAt(at + 1) | secondMask) !== second) continue;
+    for (let i = 2; i < prefix.length; i++) {
+      if (lowerAscii(value.charCodeAt(at + i)) !== prefix.charCodeAt(i)) continue candidate;
+    }
+    const after = at + prefix.length;
+    if (!isAsciiWord(value.charCodeAt(after))) continue;
+    if (at && isAsciiWord(value.charCodeAt(at - 1)) && !insidePrefix(value, at, after)) continue;
+    hits++;
+    // Count at most once per word.
+    at = after;
+    while (at + 1 < end && isAsciiWord(value.charCodeAt(at + 1))) at++;
+  }
+  return hits;
+}
+
+type PrefixTable = {
+  first: Int16Array;
+  pairs: Uint8Array;
+  seen: Uint32Array;
+};
+// Keys are the private, de-duplicated arrays from collectPlanHashes.
+// Counts are synchronous and the seen markers reset before reading each field.
+const prefixTables = new WeakMap<readonly string[], PrefixTable>();
+
+function prefixTable(prefixes: readonly string[]): PrefixTable | undefined {
+  const cached = prefixTables.get(prefixes);
+  if (cached) return cached;
+  if (prefixes.length > 255) return undefined;
+  const first = new Int16Array(prefixStride);
+  const pairs = new Uint8Array(prefixStride * prefixStride);
+  for (let i = 0; i < prefixes.length; i++) {
+    const prefix = prefixes[i];
+    if (prefix.length > 2 || !asciiPrefix.test(prefix)) return undefined;
+    const code = prefixCode[prefix.charCodeAt(0)];
+    if (prefix.length === 1) {
+      if (first[code] > 0) return undefined;
+      first[code] = i + 1;
+    } else {
+      const pair = code * prefixStride + prefixCode[prefix.charCodeAt(1)];
+      if (pairs[pair]) return undefined;
+      pairs[pair] = i + 1;
+      if (!first[code]) first[code] = -1; // Only a pair starts here.
+    }
+  }
+  const table = { first, pairs, seen: new Uint32Array(prefixes.length + 1) };
+  prefixTables.set(prefixes, table);
+  return table;
+}
+
+function addPrefixTable(source: string, table: PrefixTable, out: Uint32Array): void {
+  const { first, pairs, seen } = table;
+  seen.fill(0);
+  let word = 0;
+  for (let i = 0; i + 1 < source.length; i++) {
+    const c = source.charCodeAt(i);
+    const code = c < 128 ? prefixCode[c] : 0;
+    if (!code) { word = 0; continue; }
+    const start = !word;
+    if (start) word = i + 1;
+    const short = first[code];
+    if (!short) continue;
+    const next = prefixCode[source.charCodeAt(i + 1)];
+    if (!next) continue;
+    if (short > 0 && seen[short] !== word && (start || insidePrefix(source, i, i + 1))) {
+      seen[short] = word;
+      out[short - 1]++;
+    }
+    const long = pairs[code * prefixStride + next];
+    if (long && seen[long] !== word && i + 2 < source.length && prefixCode[source.charCodeAt(i + 2)] &&
+        (start || insidePrefix(source, i, i + 2))) {
+      seen[long] = word;
+      out[long - 1]++;
+    }
+  }
 }
 
 function addAsciiPrefixMatchesMulti(
@@ -188,54 +306,17 @@ function addAsciiPrefixMatchesMulti(
   minPrefixLen: number,
 ): void {
   if (value.length <= minPrefixLen) return;
-  let source = value;
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) >= 0x80) { source = value.normalize('NFKC'); break; }
+  const source = isAsciiString(value) ? value : value.normalize('NFKC');
+  if (prefixes.length >= 2) {
+    const table = prefixTable(prefixes);
+    if (table) return addPrefixTable(source, table, out);
   }
-  const pCount = prefixes.length;
-  for (let offset = 0; offset < source.length;) {
-    if (!isAsciiWord(source.charCodeAt(offset))) { offset++; continue; }
-    const start = offset++;
-    while (offset < source.length && isAsciiWord(source.charCodeAt(offset))) offset++;
-    const wordLen = offset - start;
-    if (wordLen <= minPrefixLen) continue;
-    for (let pi = 0; pi < pCount; pi++) {
-      const prefix = prefixes[pi];
-      if (wordLen <= prefix.length) continue;
-      if (startsWithLowerAscii(source, start, prefix)) { out[pi]++; continue; }
-      for (let segmentStart = start, i = start + 1; i <= offset; i++) {
-        if (i < offset && !isSubwordBoundary(source, offset, i)) continue;
-        if (segmentStart > start && i - segmentStart > prefix.length && startsWithLowerAscii(source, segmentStart, prefix)) {
-          out[pi]++;
-          break;
-        }
-        segmentStart = i;
-      }
-    }
-  }
+  for (let i = 0; i < prefixes.length; i++) out[i] += countNormalizedPrefix(source, prefixes[i]);
 }
 
 function countAsciiPrefixMatches(value: string, prefix: string): number {
   if (value.length <= prefix.length) return 0;
-  let source = value;
-  for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) >= 0x80) { source = value.normalize('NFKC'); break; }
-  let count = 0;
-  for (let offset = 0; offset < source.length;) {
-    if (!isAsciiWord(source.charCodeAt(offset))) { offset++; continue; }
-    const start = offset++;
-    while (offset < source.length && isAsciiWord(source.charCodeAt(offset))) offset++;
-    if (offset - start <= prefix.length) continue;
-    if (startsWithLowerAscii(source, start, prefix)) { count++; continue; }
-    for (let segmentStart = start, i = start + 1; i <= offset; i++) {
-      if (i < offset && !isSubwordBoundary(source, offset, i)) continue;
-      if (segmentStart > start && i - segmentStart > prefix.length && startsWithLowerAscii(source, segmentStart, prefix)) {
-        count++;
-        break;
-      }
-      segmentStart = i;
-    }
-  }
-  return count;
+  return countNormalizedPrefix(isAsciiString(value) ? value : value.normalize('NFKC'), prefix);
 }
 
 function dictionary(bytes: ByteView, start: number, count: number, strings: number, end: number): Taxon[] {
@@ -1374,12 +1455,17 @@ function shortPrefixWeights(
     if (prefixes[i].length < minPrefixLen) minPrefixLen = prefixes[i].length;
   }
 
+  const countPrefixes = prepareFspkPrefixesWasm(prefixes);
+  function addField(bytes: Uint8Array, hits: Uint32Array) {
+    if (bytes.length >= 24 && countPrefixes?.(bytes, hits)) return;
+    addAsciiPrefixMatchesMulti(decodeUtf8(bytes), prefixes, hits, minPrefixLen);
+  }
+
   function addDictionaryHits(at: number) {
     let counts = dictionaryCounts.get(at);
     if (!counts) {
-      const name = text(b, stringAt, b.u32(at + 4), b.u16(at + 8), postingAt, Limit.TaxonomyNameBytes);
       counts = new Uint32Array(pCount);
-      addAsciiPrefixMatchesMulti(name, prefixes, counts, minPrefixLen);
+      addField(textBytes(b, stringAt, b.u32(at + 4), b.u16(at + 8), postingAt, Limit.TaxonomyNameBytes), counts);
       dictionaryCounts.set(at, counts);
     }
     for (let i = 0; i < pCount; i++) metaHits[i] += counts[i];
@@ -1387,12 +1473,10 @@ function shortPrefixWeights(
 
   for (let row = 0; row < docCount; row++) {
     const at = docAt + row * L.SearchDocumentRecordSize;
-    const title = text(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes);
-    const summary = text(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
     titleHits.fill(0);
     metaHits.fill(0);
-    addAsciiPrefixMatchesMulti(title, prefixes, titleHits, minPrefixLen);
-    addAsciiPrefixMatchesMulti(summary, prefixes, metaHits, minPrefixLen);
+    addField(textBytes(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes), titleHits);
+    addField(textBytes(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048), metaHits);
 
     const category = b.u16(at + 4);
     if (category !== 65535) {

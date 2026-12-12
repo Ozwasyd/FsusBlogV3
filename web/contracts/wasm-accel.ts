@@ -2,6 +2,7 @@ import { decodeBase64Bytes } from './wasm-bytes.ts';
 import {
   WASM_ACCEL_BASE64,
   WASM_ACCEL_DATA_OFFSET,
+  WASM_ACCEL_PREFIX_OFFSET,
   WASM_ACCEL_POW_PREFIX_OFFSET,
   WASM_ACCEL_POW_SUFFIX_OFFSET,
   WASM_ACCEL_SMALL_SCRATCH_CAP,
@@ -13,6 +14,12 @@ interface WasmAccelExports {
   readonly crc16_modbus: (ptr: number, len: number) => number;
   readonly fnv1a_64: (ptr: number, len: number) => bigint;
   readonly murmur3_32: (ptr: number, len: number) => number;
+  readonly fspk_mixed_prefix?: WasmAccelExports['fspk_ascii_prefix'];
+  readonly fspk_mixed_prefix_table?: WasmAccelExports['fspk_ascii_prefix_table'];
+  readonly fspk_ascii_prefix_table?: (
+    padded: number, length: number, first: number, pairs: number, size: number, out: number,
+  ) => number;
+  readonly fspk_ascii_prefix?: (padded: number, len: number, first: number, second: number) => number;
   readonly sha256_once: (ptr: number, len: number, outPtr: number) => void;
   readonly sha256_pow_batch: (
     prefixLen: number,
@@ -61,6 +68,7 @@ interface WasmRuntime {
   stagedShardBuf: ArrayBufferLike | null;
   stagedShardOffset: number;
   stagedShardLength: number;
+  stagedPrefixes?: { codes: Uint16Array; counts: DataView };
 }
 
 function syncViews(rt: WasmRuntime): void {
@@ -71,6 +79,7 @@ function syncViews(rt: WasmRuntime): void {
     rt.i32 = new Int32Array(buf);
     rt.f64 = new Float64Array(buf);
     rt.stagedShardBuf = null;
+    rt.stagedPrefixes = undefined;
   }
 }
 
@@ -216,6 +225,100 @@ function ensureBuffer(rt: WasmRuntime, requiredBytes: number): Uint8Array | null
 
 export function isWasmAccelReady(): boolean {
   return getRuntime() !== null;
+}
+
+const shortAsciiPrefix = /^[a-z0-9]{1,2}$/;
+const maxPrefixFieldBytes = 2048;
+const firstPrefixAt = WASM_ACCEL_PREFIX_OFFSET + maxPrefixFieldBytes + 16;
+const prefixPairsAt = firstPrefixAt + 37 * 2;
+const prefixCountsAt = WASM_ACCEL_DATA_OFFSET - 512;
+
+// The kernel reserves zero for separators. Digits map to 1..10 and letters to 11..36.
+function prefixIndex(c: number) {
+  return c <= 57 ? c - 47 : c - 86;
+}
+
+function stagePrefixTable(rt: WasmRuntime, codes: Uint16Array): DataView {
+  if (rt.stagedPrefixes?.codes === codes) return rt.stagedPrefixes.counts;
+  const first = new DataView(rt.mem.buffer, firstPrefixAt, 37 * 2);
+  rt.mem.fill(0, firstPrefixAt, prefixPairsAt + 37 * 37);
+  for (let i = 0; i < codes.length; i++) {
+    const start = prefixIndex(codes[i] & 255);
+    const second = codes[i] >>> 8;
+    if (second) {
+      rt.mem[prefixPairsAt + start * 37 + prefixIndex(second)] = i + 1;
+      // Mark pair-only starts without losing a one-character prefix.
+      if (first.getInt16(start * 2, true) === 0) first.setInt16(start * 2, -1, true);
+    } else {
+      first.setInt16(start * 2, i + 1, true);
+    }
+  }
+  const counts = new DataView(rt.mem.buffer, prefixCountsAt, codes.length * 4);
+  rt.stagedPrefixes = { codes, counts };
+  return counts;
+}
+
+/** Snapshot a page's prefixes once. A failed field count leaves the destination unchanged. */
+export function prepareFspkPrefixesWasm(prefixes: readonly string[]) {
+  const size = prefixes.length;
+  if (size === 0 || size > 64) return null;
+  const codes = new Uint16Array(size);
+  for (let i = 0; i < size; i++) {
+    const prefix = prefixes[i];
+    if (!shortAsciiPrefix.test(prefix)) return null;
+    const code = prefix.charCodeAt(0) | (prefix.length === 2 ? prefix.charCodeAt(1) << 8 : 0);
+    if (codes.includes(code)) return null;
+    codes[i] = code;
+  }
+  // Small groups share one copy and use direct SIMD comparisons. Larger ones use one table scan.
+  const useTable = size >= 8;
+  const pending = new Uint32Array(useTable ? 0 : size);
+  return (bytes: Uint8Array, counts: Uint32Array): boolean => {
+    const length = bytes.length;
+    if (length > maxPrefixFieldBytes || counts.length !== size ||
+        !(bytes.buffer instanceof ArrayBuffer) || !(counts.buffer instanceof ArrayBuffer) ||
+        ('resizable' in bytes.buffer && bytes.buffer.resizable) ||
+        ('resizable' in counts.buffer && counts.buffer.resizable) || counts.buffer === bytes.buffer) return false;
+    const rt = getRuntime();
+    if (!rt || rt.postingsBorrowed) return false;
+    const { fspk_ascii_prefix: count, fspk_ascii_prefix_table: lookup } = rt.exports;
+    if (!count || !lookup) return false;
+    syncViews(rt);
+    const mem = rt.mem;
+    if (bytes.buffer === mem.buffer || counts.buffer === mem.buffer) return false;
+    // Keep every SIMD load inside this field's scratch, separate from staged posting data.
+    const at = WASM_ACCEL_PREFIX_OFFSET;
+    mem[at] = 0;
+    if (length) mem.set(bytes, at + 1);
+    mem.fill(0, at + 1 + length, at + 16 + length);
+    // Sampling only chooses the first kernel. Both paths validate the whole field.
+    let mixed = length !== 0 && (bytes[0] | bytes[length >>> 1] | bytes[length - 1]) >= 0x80;
+    if (!useTable && !mixed) {
+      for (let i = 0; i < size; i++) {
+        const hits = count(at, length, codes[i] & 255, codes[i] >>> 8);
+        if (hits < 0) { mixed = true; break; }
+        pending[i] = hits;
+      }
+      if (!mixed) {
+        counts.set(pending);
+        return true;
+      }
+    }
+    if (size === 1) {
+      const hits = rt.exports.fspk_mixed_prefix?.(at, length, codes[0] & 255, codes[0] >>> 8);
+      if (hits === undefined || hits < 0) return false;
+      counts[0] = hits;
+      return true;
+    }
+    // A mixed field needs only one validation scan for all of its prefixes.
+    const result = stagePrefixTable(rt, codes);
+    if (mixed || lookup(at, length, firstPrefixAt, prefixPairsAt, size, prefixCountsAt) !== 0) {
+      const check = rt.exports.fspk_mixed_prefix_table;
+      if (!check || check(at, length, firstPrefixAt, prefixPairsAt, size, prefixCountsAt) !== 0) return false;
+    }
+    for (let i = 0; i < size; i++) counts[i] = result.getUint32(i * 4, true);
+    return true;
+  };
 }
 
 export function crc16Wasm(payload: Uint8Array): number | null {
