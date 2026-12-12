@@ -1603,6 +1603,7 @@ void test_http3_recovered_response() {
     const auto* view = cli.response(sid);
     require(view && view->status == 200 && !view->complete && view->body.size() == warm,
             "Partial HTTP/3 response remains incomplete");
+    require(!cli.release_response(sid) && cli.response(sid) == view, "Reject early release of a partial response");
 
     const auto tail = std::span(payload).subspan(warm);
     require(srv.write_stream(sid, tail, true) == tail.size(), "Queue the response tail");
@@ -1617,13 +1618,23 @@ void test_http3_recovered_response() {
     require(view->complete && view->body == payload &&
             cli.quic().stream_readable_bytes(sid) == 0, "Complete only after consuming all bytes up to FIN");
 
+    {
+        const std::vector<std::uint8_t> too_large(QuicConnection::MaxStreamSendBuffer);
+        require(!cli.send_request("POST", "localhost", "/large", {}, too_large),
+                "Framing plus body must fit the stream buffer");
+    }
     const auto other = cli.send_request("GET", "localhost", "/short").value();
+    require(other == sid + 4, "Rejected request did not consume stream credit");
     pump(8);
     require(srv.write_stream(other, wire, true) == wire.size(), "End the stream at the DATA frame header");
     pump(8);
     const auto* truncated = cli.response(other);
     require(truncated && !truncated->complete && truncated->reset &&
             truncated->reset_error_code == h3_error::FrameError, "FIN does not complete a truncated frame");
+    require(cli.release_response(other) && !cli.response(other) && cli.response(sid) == view,
+            "Releasing a reset response preserves other views");
+    require(cli.release_response(sid) && !cli.response(sid) && !cli.release_response(sid),
+            "Release a completed response exactly once");
 }
 
 void test_http3_fragmented_upload() {
@@ -1902,6 +1913,8 @@ void test_http3_qpack_and_connection() {
             return std::nullopt;
         };
         const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now, dispatch); };
+        require(!cli.send_request("GET", "localhost", "/before"),
+                "No request stream before transport parameters are established");
         for (int i = 0; i < 8 && !cli.is_established(); ++i) {
             cli.poll_transmit(now, to_server);
             now += 1'000'000;
@@ -1948,6 +1961,7 @@ void test_http3_qpack_and_connection() {
             return true;
         }, 1) == 1, "Hold an authenticated request until after the close");
         cli.quic().close(true, h3_error::NoError);
+        require(!cli.send_request("GET", "localhost", "/closed"), "No new request after local close");
         require(cli.poll_transmit(now, to_server) && srv.is_draining(),
                 deliver_handshake_done ? "Peer accepts CONNECTION_CLOSE after HANDSHAKE_DONE"
                                        : "Peer accepts CONNECTION_CLOSE before HANDSHAKE_DONE");
@@ -2405,6 +2419,12 @@ void test_http3_qpack_and_connection() {
                   rv2 && rv2->complete && rv2->status == 200 && rv2->body.empty() &&
                   rv3 && rv3->complete && rv3->status == 204,
                   "H3 wave churn responses completed accurately");
+            const auto* cancelled = cli.response(s4);
+            require(cancelled && cancelled->reset && cancelled->reset_error_code == h3_error::RequestCancelled,
+                    "Peer confirms cancellation on each wave");
+            require(cli.release_response(s1) && cli.release_response(s2) && cli.release_response(s3) &&
+                    cli.release_response(s4) && !cli.response(s4),
+                    "Finished and reset client responses can be discarded on each wave");
         }
         pump(4);
         check(srv.active_stream_count() == 0 &&

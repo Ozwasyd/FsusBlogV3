@@ -308,7 +308,7 @@ public:
     void on_timeout(std::int64_t now_ns) { quic_.on_timeout(now_ns); }
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept { return quic_.next_deadline_ns(); }
 
-    // Open a new bidirectional stream and queue an HTTP/3 request (HEADERS + optional DATA + optional trailing HEADERS).
+    // Requires established 1-RTT keys and peer flow limits. Queues HEADERS, optional DATA and trailers.
     [[nodiscard]] std::optional<std::uint64_t> send_request(
         std::string_view method,
         std::string_view authority,
@@ -321,7 +321,9 @@ public:
     // Send a GREASE unidirectional stream to verify server RFC 9114 §6.2 tolerance.
     [[nodiscard]] bool send_grease_uni_stream();
 
+    // A view remains valid until its terminal response is explicitly released.
     [[nodiscard]] const ResponseView* response(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool release_response(std::uint64_t stream_id) noexcept;
     [[nodiscard]] std::optional<std::uint64_t> peer_goaway_id() const noexcept { return peer_goaway_id_; }
     [[nodiscard]] bool peer_settings_received() const noexcept { return peer_settings_received_; }
     [[nodiscard]] bool is_established() const noexcept { return quic_.is_established(); }

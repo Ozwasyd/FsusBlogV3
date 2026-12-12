@@ -1212,19 +1212,23 @@ std::optional<std::uint64_t> ClientConnection::send_request(
     std::span<const std::uint8_t> body,
     std::span<const std::pair<std::string_view, std::string_view>> trailers,
     bool inject_grease_frame) {
+    if (!quic_.is_established()) return std::nullopt;
     ensure_local_uni_streams();
-    auto sid_opt = quic_.open_local_bidi_stream();
-    if (!sid_opt) return std::nullopt;
-    const std::uint64_t sid = *sid_opt;
+    constexpr auto budget = quic::QuicConnection::MaxStreamSendBuffer;
+    if (body.size() > budget) return std::nullopt;
 
     std::vector<std::uint8_t> qpack_hdrs;
+    qpack_hdrs.reserve(128);
     qpack::RequestEncoder enc(qpack_hdrs);
     if (!enc.begin(method, "https", authority, path)) return std::nullopt;
     for (const auto& [k, v] : extra_headers) {
         if (!enc.append(k, v)) return std::nullopt;
     }
 
+    if (qpack_hdrs.size() > budget - body.size()) return std::nullopt;
     std::vector<std::uint8_t> wire;
+    // Space for HEADERS, a DATA prefix and the optional GREASE frame.
+    wire.reserve(qpack_hdrs.size() + 25);
     if (inject_grease_frame) {
         // RFC 9114 §9 GREASE frame type: 0x1f * 3 + 0x21 = 0x7E
         append_h3_frame_header(wire, 0x7Eu, 4);
@@ -1235,7 +1239,13 @@ std::optional<std::uint64_t> ClientConnection::send_request(
 
     if (!body.empty()) {
         append_h3_frame_header(wire, frame_type::Data, body.size());
-        wire.insert(wire.end(), body.begin(), body.end());
+        if (wire.size() > budget - body.size()) return std::nullopt;
+        // The normal DATA payload goes directly into retransmission storage.
+        // Only trailers require another field section after the body.
+        if (!trailers.empty()) {
+            wire.insert(wire.end(), body.begin(), body.end());
+            body = {};
+        }
     }
 
     if (!trailers.empty()) {
@@ -1269,13 +1279,12 @@ std::optional<std::uint64_t> ClientConnection::send_request(
         wire.insert(wire.end(), tb.begin(), tb.end());
     }
 
-    // Write in bounded chunks if larger than MaxStreamSendBuffer, else one shot
-    if (wire.size() <= quic::QuicConnection::MaxStreamSendBuffer) {
-        if (quic_.write_stream(sid, wire, true) != wire.size()) return std::nullopt;
-    } else {
+    // Reserve an ID only for a fully encoded request that fits on a fresh stream.
+    if (wire.size() > budget - body.size()) return std::nullopt;
+    const auto sid = quic_.open_local_bidi_stream();
+    if (!sid || quic_.write_stream_pair(*sid, wire, body, true) != wire.size() + body.size())
         return std::nullopt;
-    }
-    streams_.emplace(sid, ClientStream{});
+    streams_.try_emplace(*sid);
     return sid;
 }
 
@@ -1421,6 +1430,15 @@ void ClientConnection::process_events() {
 const ClientConnection::ResponseView* ClientConnection::response(std::uint64_t stream_id) const noexcept {
     auto it = streams_.find(stream_id);
     return (it != streams_.end()) ? &it->second.view : nullptr;
+}
+
+bool ClientConnection::release_response(std::uint64_t stream_id) noexcept {
+    const auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return false;
+    const auto& view = it->second.view;
+    if (!view.complete && !view.reset) return false;
+    streams_.erase(it);
+    return true;
 }
 
 } // namespace fsus::http3
