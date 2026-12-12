@@ -2676,41 +2676,53 @@ struct AesFallbackView {
     }
 #else
     // Plane bit 16*b + 4*r + c is row r, column c of block b.
-    void encrypt_blocks(const std::uint8_t* src, std::uint8_t* dst, std::size_t count) const noexcept {
+    template<bool Single>
+    void encrypt_planes(const std::uint8_t* src, std::uint8_t* dst, std::size_t count) const noexcept {
+        // One block occupies the low 16 bits. Multiple blocks use
+        // independent 16-bit lanes with the round key broadcast to all.
+        constexpr auto lanes = Single ? 1ULL : 0x0001000100010001ULL;
         std::array<AesPlanes, 2> scratch;
         auto& [x, delta] = scratch;
         const auto add_key = [&](unsigned r) {
             for (unsigned i = 0; i < 8; ++i) {
-                x[i] ^= 0x0001000100010001ULL * read_u16_le(rk.data() + 16 * r + 2 * i);
+                x[i] ^= lanes * read_u16_le(rk.data() + 16 * r + 2 * i);
             }
         };
         while (count) {
-            const auto n = std::min<std::size_t>(4, count);
+            const auto n = Single ? 1uz : std::min<std::size_t>(4, count);
             x = aes_load_planes(src, n);
             add_key(0);
             for (unsigned round = 1; round <= rounds; ++round) {
                 x = aes_sub_planes(x);
                 for (auto& p : x) {
                     // ShiftRows rotates nibbles in rows 2,3 by two, then rows 1,3 by one.
-                    const auto d = ((p >> 2) ^ p) & 0x3300330033003300ULL;
+                    const auto d = ((p >> 2) ^ p) & (lanes * 0x3300u);
                     p ^= d ^ (d << 2);
-                    p = (p & 0x0f0f0f0f0f0f0f0fULL) | ((p >> 1) & 0x7070707070707070ULL) |
-                        ((p << 3) & 0x8080808080808080ULL);
+                    p = (p & (lanes * 0x0f0fu)) | ((p >> 1) & (lanes * 0x7070u)) |
+                        ((p << 3) & (lanes * 0x8080u));
                 }
                 if (round != rounds) {
                     // MixColumns: next row XOR the opposite pair XOR xtime(this XOR next).
                     for (unsigned i = 0; i < 8; ++i) {
-                        const auto next = ((x[i] >> 4) & 0x0fff0fff0fff0fffULL) |
-                                          ((x[i] << 12) & 0xf000f000f000f000ULL);
-                        delta[i] = x[i] ^ next;
-                        x[i] = next ^ ((delta[i] >> 8) & 0x00ff00ff00ff00ffULL) ^
-                                      ((delta[i] << 8) & 0xff00ff00ff00ff00ULL);
+                        if constexpr (Single) {
+                            const auto p = static_cast<std::uint16_t>(x[i]);
+                            const auto next = std::rotr(p, 4);
+                            const auto diff = static_cast<std::uint16_t>(p ^ next);
+                            delta[i] = diff;
+                            x[i] = next ^ std::byteswap(diff);
+                        } else {
+                            const auto next = ((x[i] >> 4) & 0x0fff0fff0fff0fffULL) |
+                                              ((x[i] << 12) & 0xf000f000f000f000ULL);
+                            delta[i] = x[i] ^ next;
+                            x[i] = next ^ ((delta[i] >> 8) & 0x00ff00ff00ff00ffULL) ^
+                                          ((delta[i] << 8) & 0xff00ff00ff00ff00ULL);
+                        }
                     }
                     // xtime reduces the high coefficient with x^4 + x^3 + x + 1.
-                    x[0] ^= delta[7];        x[1] ^= delta[0] ^ delta[7];
-                    x[2] ^= delta[1];        x[3] ^= delta[2] ^ delta[7];
+                    x[0] ^= delta[7];            x[1] ^= delta[0] ^ delta[7];
+                    x[2] ^= delta[1];            x[3] ^= delta[2] ^ delta[7];
                     x[4] ^= delta[3] ^ delta[7]; x[5] ^= delta[4];
-                    x[6] ^= delta[5];        x[7] ^= delta[6];
+                    x[6] ^= delta[5];            x[7] ^= delta[6];
                 }
                 add_key(round);
             }
@@ -2727,6 +2739,11 @@ struct AesFallbackView {
             count -= n;
         }
         sec::secure_zero(scratch.data(), sizeof(scratch));
+    }
+
+    void encrypt_blocks(const std::uint8_t* src, std::uint8_t* dst, std::size_t count) const noexcept {
+        if (count == 1) encrypt_planes<true>(src, dst, 1);
+        else encrypt_planes<false>(src, dst, count);
     }
 #endif
 
