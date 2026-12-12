@@ -5037,8 +5037,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             // Preserve the per-turn budget. Smaller reads on
                             // multi-turn bodies reduce pauses between bursts.
                             constexpr std::size_t turn = 256 * 1024;
-                            const std::size_t chunk = cs.pending_body_size > turn ? 32768 : 65536;
-                            const unsigned chunks = cs.pending_body_size > turn ? 8 : 4;
+                            const bool narrow = cs.pending_body_size > turn * 4;
+                            const std::size_t chunk = narrow ? 32768 : 65536;
+                            const unsigned chunks = narrow ? 8 : 4;
                             bool closed_peer = false;
                             for (unsigned chunk_iter = 0; chunk_iter < chunks; ++chunk_iter) {
                                 const std::size_t cur_buffered = cs.in_buf.size() - cs.in_consumed;

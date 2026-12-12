@@ -642,6 +642,19 @@ void test_http1_tls_input_lifetime() {
     expect(client, "/work/small");
     expect(client, "/mark/next");
 
+    // Exceed both the retained field count and the vector capacity limit.
+    // A following inline request must observe exactly its own Host field.
+    for (unsigned count : {18u, 66u}) {
+        auto request = post("large", payload.size());
+        request.resize(request.size() - 2);
+        for (unsigned i = 0; i < count; ++i)
+            request += std::format("X-{}-{}: {}\r\n", std::string(72, 'k'), i, std::string(160, 'v'));
+        request += "\r\n" + payload + "GET /mark/clean HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.send(as_bytes(request));
+        expect(client, "/work/large");
+        expect(client, "/mark/clean");
+    }
+
     // Wait for a reply before completing each fragment, independent of TCP coalescing.
     client.send(as_bytes("GET /mark/idle HTTP/1.1\r\nHost: localhost\r\n\r\nGE"));
     expect(client, "/mark/idle");
@@ -661,7 +674,7 @@ void test_http1_tls_input_lifetime() {
     while (client.receive_some()) require(client.plain.empty(), "No data follows the last response");
     require(client.plain.empty(), "TLS pipeline closes without extra bytes");
     const auto stats = server.stats();
-    require(stats.worker_pool_total == 2 && stats.rate_limited_total == 1, "Dispatch and admission occur once");
+    require(stats.worker_pool_total == 4 && stats.rate_limited_total == 1, "Dispatch and admission occur once per request");
     server.stop();
 }
 
