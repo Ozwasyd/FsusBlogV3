@@ -5254,11 +5254,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 h3_req_free_pool.push_back(std::move(ptr));
             };
 
-            std::vector<std::array<std::uint8_t, 2048>> rx_storage(kBatch);
+            // The fixed slots are only touched when receive coalescing is unavailable.
+            auto rx_storage = std::make_unique_for_overwrite<std::array<std::uint8_t, 2048>[]>(kBatch);
             std::array<std::uint8_t*, kBatch> rx_ptrs{};
             for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
             std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
-            sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage.front().size());
+            sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage[0].size());
+            const auto read_limit = receiver.enable_coalescing(impl_->udp_fd)
+                ? sys::UdpReceiveBatch::CoalescedSlots : kBatch;
 
             static_assert(kBatch == sys::UdpSendBatch::Capacity);
             std::vector<std::uint8_t> tx_storage(kBatch * quic::MaxUdpDatagramBytes);
@@ -5624,7 +5627,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     };
                     for (std::size_t i = 0; i < cnt; ++i) {
                         if (rx_meta[i].truncated) continue;
-                        const auto dg = std::span<std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
+                        const auto dg = std::span<std::uint8_t>(rx_meta[i].data, rx_meta[i].size);
                         const auto& from_ep = rx_meta[i].peer;
                         impl_->server_stats.add(ServerStat::H3PacketsIn);
 
@@ -5722,7 +5725,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     flush_tx_batch();
                     if (would_block) break;
-                    if (cnt < kBatch) {
+                    if (cnt < read_limit) {
                         if (!receive_again) break;
                         retried_short_receive = true;
                     }
@@ -5781,10 +5784,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     const std::int64_t rem_ns = earliest_dl - now_ns;
                     poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
                 }
+                // A coalesced read can outlive the four-round packet budget.
+                // The socket may already be empty even with segments waiting.
+                const bool buffered_rx = receiver.buffered();
                 h3_ctx->poller.enter_wait_check();
                 if (impl_->internal_stop.load(std::memory_order_acquire) ||
-                    h3_ctx->completed.has_ready() ||
-                    h3_ctx->completed_file_reads.has_ready()) {
+                    h3_ctx->completed.has_ready() || h3_ctx->completed_file_reads.has_ready() ||
+                    (buffered_rx && !sender.blocked())) {
                     h3_ctx->poller.cancel_wait();
                     udp_ready = true; // Check the socket even under continuous worker completions.
                     continue;
@@ -5799,7 +5805,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // Idle timers and worker wakes need no speculative receive syscall.
                 // The poller consumes wake notifications internally. The UDP
                 // socket is its only registered IO source. A write wake also checks for input.
-                udp_ready = h3_ctx->poller.wait_ns(evs, poll_wait_ns) != 0;
+                udp_ready = h3_ctx->poller.wait_ns(evs, poll_wait_ns) != 0 || buffered_rx;
             }
 
             // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush
