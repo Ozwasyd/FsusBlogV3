@@ -181,6 +181,62 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     assertCleanDiagnostics(diag)
   })
 
+  test('article heading jumps keep the comment list while permalinks still load their context', async ({ page }) => {
+    const path = `**/api/binary/comment/${ARTICLE_ID}`
+    const diagnostics = attachDiagnostics(page)
+    const calls: string[] = []
+    const contentType = 'application/octet-stream'
+    const empty = Buffer.from(encodeFrame(FrameType.CommentTreeRootCursor, new Uint8Array(13)))
+    const unavailable = new Uint8Array(32)
+    unavailable[24] = 1 // Unavailable permalink, so the reader falls back to roots.
+    const context = Buffer.from(encodeFrame(FrameType.CommentPermalinkContext, unavailable))
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    await page.route(path, async route => {
+      calls.push('roots')
+      await pending
+      return route.fulfill({ contentType, body: empty })
+    })
+    await page.route(`${path}/context/17`, route => {
+      calls.push('context')
+      return route.fulfill({ contentType, body: context })
+    })
+    const jump = (hash: string) => page.evaluate(value => new Promise<void>(resolve => {
+      window.addEventListener('hashchange', () => requestAnimationFrame(() => resolve()), { once: true })
+      location.hash = value
+    }), hash)
+    await page.goto('/')
+    try {
+      await Promise.all([
+        page.waitForRequest(path),
+        page.locator(`#app[data-v-app] .article-list a[href="/article/${ARTICLE_ID}"]`).click(),
+      ])
+      await jump('#opening')
+      expect(calls).toEqual(['roots'])
+    } finally {
+      release()
+    }
+    const comments = page.locator('#app[data-v-app] .article-comments')
+    const list = comments.locator('.comment-empty')
+    await expect(list).toBeVisible()
+    const initial = await list.elementHandle()
+    await jump('#page-content')
+    await jump('#reading-section')
+    await jump('#comment-0')
+    expect(await initial.evaluate(node => node.isConnected)).toBe(true)
+    expect(calls).toEqual(['roots'])
+
+    await jump('#comment-17')
+    await expect(comments.locator(':scope > .comment-status')).toHaveCount(1)
+    await expect(list).toBeVisible()
+    expect(calls).toEqual(['roots', 'context', 'roots'])
+    await jump('#article-comments-title')
+    await expect(comments.locator(':scope > .comment-status')).toHaveCount(0)
+    await expect(list).toBeVisible()
+    expect(calls).toEqual(['roots', 'context', 'roots', 'roots'])
+    assertCleanDiagnostics(diagnostics)
+  })
+
   test('a long article starts while its route loads and keeps its final link reachable from the home list', async ({ page, browserName }) => {
     const detailPath = `**/api/binary/article/${LONG_ARTICLE_ID}.aeds`
     let releaseDetail!: () => void

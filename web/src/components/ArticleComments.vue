@@ -19,7 +19,9 @@ const emit = defineEmits<{ changed: [notice: MessageKey, id?: string] }>()
 const route = useRoute()
 const roots = shallowRef<CommentRoot[]>([])
 const linked = shallowRef<CommentContext | null>()
-const target = ref<string>()
+// Only comment permalinks change the data being read. A heading jump
+// should preserve an in-flight request and any pages already expanded.
+const target = computed(() => route.hash.match(/^#comment-([1-9][0-9]{0,18})$/)?.[1])
 const next = ref<string | null>(null)
 const permalinkNodes = computed(() => {
   if (!linked.value) return []
@@ -174,14 +176,13 @@ async function saveEdit() {
   }
 }
 
-async function load(follow: boolean, hash?: string) {
+async function load(follow: boolean) {
   if (follow && request) return
   if (!follow) {
     request?.abort()
     roots.value = []
     linked.value = undefined
     writeEnabled.value = false
-    target.value = hash?.match(/^#comment-([1-9][0-9]{0,18})$/)?.[1]
     next.value = null
   }
   const controller = new AbortController()
@@ -217,8 +218,8 @@ async function load(follow: boolean, hash?: string) {
   }
 }
 
-watch([() => props.articleId, () => props.publication, () => route.hash, restart], ([, , hash]) => {
-  if (!props.island) void load(false, hash)
+watch([() => props.articleId, () => props.publication, target, restart], () => {
+  if (!props.island) void load(false)
 }, { immediate: true })
 
 watch(identityEpoch, () => {

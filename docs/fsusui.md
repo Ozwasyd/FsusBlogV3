@@ -39,6 +39,8 @@ If any asset is missing, Vite throws immediately and aborts the build. `optimize
 
 Once the Vue article view accepts its ArticleDetail and has no retained server-rendered body, supported browsers can preload the same-origin Markdown Wasm asset before the renderer asks for it. The view uses the public FsusUI asset resolver and a WebAssembly SIMD feature check, and only adds the hint once per page. WebKit uses the normal loader because the preload and the renderer fetch can each transfer the full Wasm file. FsusUI owns runtime initialization and the safe rendering fallback.
 
+In the Vue article view, heading navigation preserves the current comment list, expanded replies and pending reads. Changing the article, publication or comment permalink still reloads the appropriate list or context. Explicit retries and successful mutations still refresh comments. Reply and edit controls continue to respond to the full route and identity changes.
+
 ## 2. Vite Dev Server Integration (`vite.config.ts`)
 
 Running `pnpm --dir web dev` binds `localhost:5173` (`FSUS_WEB_PORT`, `strictPort: true`) and proxies backend traffic to `http://127.0.0.1:5080` (`FSUS_SERVER_URL`, `changeOrigin: false`):
