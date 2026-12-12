@@ -752,14 +752,15 @@ void run_quic_benchmarks(bool reorder = false) {
     }
 }
 
-// Authenticated HTTP/3 over an in-memory link. Wall time measures CPU work
-// at both endpoints. The synthetic clock supplies transport deadlines only.
 // Real UDP loopback through the production HTTP/3 reactor. The client waits
 // for socket readiness or recovery deadlines instead of spinning between sends.
-void run_http3_udp_benchmarks() {
+enum class UdpWorkload { Download, UploadPlain, UploadSegmented };
+
+void run_http3_udp_benchmarks(UdpWorkload mode) {
     using namespace quic;
     constexpr std::size_t depth_limit = 16, bulk = 48 * 1024;
-    auto content = std::make_shared<std::vector<std::uint8_t>>(bulk + depth_limit);
+    const bool uploading = mode != UdpWorkload::Download;
+    auto content = std::make_shared<std::vector<std::uint8_t>>(uploading ? 2 * 1024 * 1024 : bulk + depth_limit);
     for (std::size_t i = 0; i < content->size(); ++i) (*content)[i] = static_cast<std::uint8_t>(i * 13 + i / 191);
     http::Router router;
     router.add(http::Method::Get, "/udp/{offset:int}", [content](const http::Request& req) {
@@ -768,6 +769,15 @@ void run_http3_udp_benchmarks() {
         const auto size = index == static_cast<int>(depth_limit) ? bulk : 1536;
         return http::Response::aeds_shared(content, std::span(*content).subspan(index, size));
     }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    if (uploading) {
+        router.add(http::Method::Post, "/upload/{bytes:int}", [content](const http::Request& req) {
+            const auto size = static_cast<std::size_t>(req.route_i32("bytes").value_or(-1));
+            if (!size || size > content->size() || req.on_reactor_thread ||
+                !std::ranges::equal(req.body, std::span(*content).first(size)))
+                return http::Response::text("Bad upload", 400);
+            return http::Response::text("ok");
+        }, {.rate_policy = http::RatePolicy::Query});
+    }
     http::RequestPipelineConfig cfg{};
     cfg.enable_http3 = true;
     cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
@@ -776,9 +786,9 @@ void run_http3_udp_benchmarks() {
     server.bind_and_start("127.0.0.1", 0, 2);
     if (!server.bound_http3_port()) throw std::runtime_error("HTTP/3 UDP listener");
     const auto endpoint = sys::udp_endpoint_from_ip("127.0.0.1", server.bound_http3_port()).value();
-    const auto fd = sys::create_nonblocking_udp_client(false);
+    const sys::FileFd socket(sys::create_nonblocking_udp_client(false));
+    const auto fd = socket.native();
     if (fd < 0) throw std::runtime_error("HTTP/3 UDP socket");
-    struct Close { int fd; ~Close() { sys::close_fd(fd); } } close{fd};
     sys::EventPoller poller;
     poller.add_or_modify(fd, 1, true, false);
     std::array<sys::EventPoller::Event, 4> ready;
@@ -786,15 +796,31 @@ void run_http3_udp_benchmarks() {
     std::array<std::uint8_t*, 64> buffers;
     for (std::size_t i = 0; i < buffers.size(); ++i) buffers[i] = packets[i].data();
     std::array<sys::UdpPacketMeta, 64> meta;
+    sys::UdpReceiveBatch receiver(buffers, packets.front().size());
     QuicConnectionConfig ccfg{};
     ccfg.role = QuicRole::Client;
     http3::ClientConnection client(ccfg, ConnectionId::from_span(as_bytes("udpcli01")).value(),
                                    ConnectionId::from_span(as_bytes("udpinit1")).value(), monotonic_ns());
-    const auto send = [&](auto data) {
-        bool blocked = false;
-        if (sys::udp_sendto_nonblocking(fd, data, endpoint, blocked) != static_cast<std::ptrdiff_t>(data.size()))
-            throw std::runtime_error("HTTP/3 UDP send");
+    // Both upload modes seal into the same slots. Only the socket submission differs.
+    std::vector<std::uint8_t> arena(sys::UdpSendBatch::Capacity * MaxUdpDatagramBytes);
+    sys::UdpSendBatch sender(arena);
+    const auto acquire = [&] { return sender.acquire(); };
+    const auto commit = [&](std::size_t n) {
+        if (!sender.commit(n, endpoint)) throw std::runtime_error("HTTP/3 UDP transmit capacity");
         return true;
+    };
+    const auto plain = [&](auto queue, bool& blocked) noexcept {
+        return sys::udp_send_batch(fd, queue, blocked);
+    };
+    const auto transmit = [&](std::int64_t now) {
+        // Retry a blocked suffix in place. Its packet numbers have already been committed.
+        const bool retry = sender.pending() != 0;
+        if (!retry) client.quic().poll_transmit_direct(now, acquire, commit, sys::UdpSendBatch::Capacity);
+        const auto pending = sender.pending();
+        if (!pending) return;
+        const auto accepted = mode == UdpWorkload::UploadSegmented ? sender.send(fd) : sender.drain(plain);
+        if (accepted + sender.pending() != pending) throw std::runtime_error("HTTP/3 UDP send failed");
+        if (retry != (sender.pending() != 0)) poller.add_or_modify(fd, 1, true, !retry);
     };
     const auto drive = [&](auto done) {
         const auto deadline = monotonic_ns() + 5'000'000'000LL;
@@ -803,32 +829,47 @@ void run_http3_udp_benchmarks() {
             if (now >= deadline || client.is_closed() || client.is_draining())
                 throw std::runtime_error("HTTP/3 UDP deadline or close");
             client.on_timeout(now);
-            client.poll_transmit(now, send, 64);
-            if (done()) return;
+            transmit(now);
+            if (!sender.pending() && done()) return;
             bool blocked = false;
-            const auto count = sys::udp_recv_batch(fd, buffers, packets.front().size(), meta, blocked);
+            const auto count = receiver.receive(fd, meta, blocked);
+            const auto received_at = monotonic_ns();
             if (!count) {
                 if (!blocked) throw std::runtime_error("HTTP/3 UDP receive");
-                const auto wait = std::clamp<std::int64_t>(client.next_deadline_ns() - now, 10'000, 10'000'000);
+                const auto wait = std::clamp<std::int64_t>(client.next_deadline_ns() - received_at, 10'000, 10'000'000);
                 (void)poller.wait_ns(ready, wait);
                 continue;
             }
             for (std::size_t i = 0; i < count; ++i) {
-                if (meta[i].peer != endpoint || !client.on_datagram(std::span(packets[i]).first(meta[i].size), now))
+                if (meta[i].truncated || meta[i].peer != endpoint ||
+                    !client.on_datagram_inplace({meta[i].data, meta[i].size}, received_at))
                     throw std::runtime_error("HTTP/3 UDP datagram");
             }
         }
     };
     drive([&] { return client.is_established() && client.peer_settings_received(); });
     struct Case { std::size_t depth, bytes, rounds; };
-    for (const auto [depth, bytes, rounds] : {Case{1, 1536, 2048}, Case{16, 1536, 512}, Case{1, bulk, 512}}) {
+    constexpr std::array downloads{Case{1, 1536, 2048}, Case{16, 1536, 512}, Case{1, bulk, 512}};
+    constexpr std::array uploads{Case{1, 4096, 1024}, Case{1, 65536, 512}, Case{1, 262144, 256}, Case{1, 2097152, 256}};
+    const std::span<const Case> cases = uploading ? std::span<const Case>(uploads) : std::span<const Case>(downloads);
+    for (const auto [depth, bytes, rounds] : cases) {
         std::array<std::string, depth_limit> paths;
         std::array<std::uint64_t, depth_limit> ids;
         const auto first = bytes == bulk ? depth_limit : 0;
-        for (std::size_t i = 0; i < depth; ++i) paths[i] = std::format("/udp/{}", first + i);
+        for (std::size_t i = 0; i < depth; ++i)
+            paths[i] = uploading ? std::format("/upload/{}", bytes) : std::format("/udp/{}", first + i);
+        const auto declaration = std::to_string(bytes);
+        const std::array<std::pair<std::string_view, std::string_view>, 3> headers{{
+            {"origin", "https://localhost"}, {"content-length", declaration}, {"content-type", "application/octet-stream"}
+        }};
         const auto batch = [&] {
-            for (std::size_t i = 0; i < depth; ++i)
-                ids[i] = client.send_request("GET", "localhost", paths[i]).value();
+            for (std::size_t i = 0; i < depth; ++i) {
+                const auto id = uploading
+                    ? client.send_request("POST", "localhost", paths[i], headers, std::span(*content).first(bytes))
+                    : client.send_request("GET", "localhost", paths[i]);
+                if (!id) throw std::runtime_error("HTTP/3 UDP request rejected");
+                ids[i] = *id;
+            }
             drive([&] {
                 for (std::size_t i = 0; i < depth; ++i) {
                     const auto* r = client.response(ids[i]);
@@ -839,11 +880,13 @@ void run_http3_udp_benchmarks() {
             });
             for (std::size_t i = 0; i < depth; ++i) {
                 const auto* r = client.response(ids[i]);
-                if (r->status != 200 || !std::ranges::equal(r->body, std::span(*content).subspan(first + i, bytes)))
+                const auto expected = uploading ? as_bytes("ok") : std::span<const std::uint8_t>(*content).subspan(first + i, bytes);
+                if (r->status != 200 || !std::ranges::equal(r->body, expected))
                     throw std::runtime_error("Incorrect HTTP/3 UDP response");
+                if (!client.release_response(ids[i])) throw std::runtime_error("HTTP/3 UDP incomplete response");
             }
         };
-        for (int n = 0; n < 32; ++n) batch();
+        for (int n = 0; n < (uploading ? 8 : 32); ++n) batch();
         std::vector<std::int64_t> samples(rounds);
         const auto before = client.quic().stats();
         const auto start = monotonic_ns();
@@ -855,13 +898,20 @@ void run_http3_udp_benchmarks() {
         const auto elapsed = monotonic_ns() - start;
         const auto after = client.quic().stats();
         std::ranges::sort(samples);
-        std::cout << std::format("H3 UDP depth={} bytes={} batches={} {:.1f} req/s batch p50={:.2f} us p99={:.2f} us rx={} tx={}\n",
-            depth, bytes, rounds, 1e9 * rounds * depth / elapsed, samples[rounds / 2] / 1e3, samples[rounds * 99 / 100] / 1e3,
-            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+        if (after.failed_auth) throw std::runtime_error("HTTP/3 UDP authentication failure");
+        const auto label = mode == UdpWorkload::Download ? "H3 UDP" :
+            (mode == UdpWorkload::UploadPlain ? "H3 UDP upload plain" : "H3 UDP upload segmented");
+        std::cout << std::format("{} depth={} bytes={} batches={} {:.1f} req/s batch p50={:.2f} us p99={:.2f} us "
+            "rx={} tx={} p95={:.2f} us max={:.2f} us lost={}\n",
+            label, depth, bytes, rounds, 1e9 * rounds * depth / elapsed, samples[rounds / 2] / 1e3,
+            samples[rounds * 99 / 100] / 1e3, after.packets_in - before.packets_in, after.packets_out - before.packets_out,
+            samples[rounds * 95 / 100] / 1e3, samples.back() / 1e3, after.packets_lost - before.packets_lost);
     }
     server.stop();
 }
 
+// Authenticated HTTP/3 over an in-memory link. Wall time measures CPU work
+// at both endpoints. The synthetic clock supplies transport deadlines only.
 void run_http3_benchmarks() {
     using namespace quic;
     std::int64_t now = 1'000'000'000;
@@ -899,7 +949,7 @@ void run_http3_benchmarks() {
         }, 64);
         now += 100'000;
         server.poll_transmit_direct(now, slot, [&](std::size_t n) {
-            if (!client.on_datagram(std::span(packet).first(n), now))
+            if (!client.on_datagram_inplace(std::span(packet).first(n), now))
                 throw std::runtime_error("HTTP/3 client receive");
             return true;
         }, 64);
@@ -924,6 +974,7 @@ void run_http3_benchmarks() {
                 if (!r || !r->complete) continue;
                 if (dispatched != previous + 1 || r->reset || r->status != 200 || !std::ranges::equal(r->body, page))
                     throw std::runtime_error("Incorrect HTTP/3 response");
+                if (!client.release_response(*id)) throw std::runtime_error("HTTP/3 incomplete response");
                 return;
             }
             throw std::runtime_error(std::format("HTTP/3 stalled: upload={} id={} dispatched={} active={} queued={} pending={} "
@@ -1623,7 +1674,12 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::string_view(argv[i]) == "--h3-udp") {
-            run_http3_udp_benchmarks();
+            run_http3_udp_benchmarks(UdpWorkload::Download);
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--h3-udp-upload") {
+            run_http3_udp_benchmarks(UdpWorkload::UploadPlain);
+            run_http3_udp_benchmarks(UdpWorkload::UploadSegmented);
             return 0;
         }
         if (std::string_view(argv[i]) == "--http3") {

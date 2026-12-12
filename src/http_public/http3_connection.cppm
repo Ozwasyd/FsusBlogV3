@@ -302,13 +302,15 @@ public:
                      std::int64_t now_ns);
 
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns);
+    // The caller owns the receive slot. QUIC may unprotect the packet in place.
+    [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
     std::size_t poll_transmit(std::int64_t now_ns,
                               quic::QuicConnection::DatagramSinkRef sink,
                               std::size_t max_datagrams = 64);
     void on_timeout(std::int64_t now_ns) { quic_.on_timeout(now_ns); }
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept { return quic_.next_deadline_ns(); }
 
-    // Open a new bidirectional stream and queue an HTTP/3 request (HEADERS + optional DATA + optional trailing HEADERS).
+    // Requires established 1-RTT keys and peer flow limits. Queues HEADERS, optional DATA and trailers.
     [[nodiscard]] std::optional<std::uint64_t> send_request(
         std::string_view method,
         std::string_view authority,
@@ -321,7 +323,9 @@ public:
     // Send a GREASE unidirectional stream to verify server RFC 9114 §6.2 tolerance.
     [[nodiscard]] bool send_grease_uni_stream();
 
+    // A view remains valid until its terminal response is explicitly released.
     [[nodiscard]] const ResponseView* response(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool release_response(std::uint64_t stream_id) noexcept;
     [[nodiscard]] std::optional<std::uint64_t> peer_goaway_id() const noexcept { return peer_goaway_id_; }
     [[nodiscard]] bool peer_settings_received() const noexcept { return peer_settings_received_; }
     [[nodiscard]] bool is_established() const noexcept { return quic_.is_established(); }
@@ -333,9 +337,7 @@ public:
 private:
     struct ClientStream {
         ResponseView view;
-        std::vector<std::uint8_t> rx_buf;
-        std::size_t rx_off = 0;
-        std::uint8_t frame_phase = 0; // 0=Header, 1=Payload, 2=Skip
+        std::vector<std::uint8_t> partial_headers;
         std::uint64_t frame_type = 0;
         std::uint64_t frame_remaining = 0;
     };
@@ -355,9 +357,11 @@ private:
     std::optional<std::uint64_t> peer_goaway_id_;
     std::unordered_map<std::uint64_t, PeerUni> peer_uni_;
     std::unordered_map<std::uint64_t, ClientStream> streams_;
+    std::vector<qpack::Header> decoded_headers_;
     std::vector<quic::QuicStreamEvent> events_scratch_;
 
     void ensure_local_uni_streams();
+    [[nodiscard]] bool finish_datagram();
     void process_events();
 };
 

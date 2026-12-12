@@ -67,7 +67,7 @@ class SupportInfrastructureTest(unittest.TestCase):
             "fsusblog-server", "fsusblog-plugin-worker",
         })
         self.assertEqual(run.call_count, len(BENCHMARK_SUITES))
-        for suite in ("transport", "http1", "h2-upload", "http3", "h3-udp", "crc16", "aeds", "aead", "worker-queue", "handoff", "handoff-idle", "tls-fairness", "quic", "quic-reorder"):
+        for suite in ("transport", "http1", "h2-upload", "http3", "h3-udp", "h3-udp-upload", "crc16", "aeds", "aead", "worker-queue", "handoff", "handoff-idle", "tls-fairness", "quic", "quic-reorder"):
             self.assertEqual(sum(f"--{suite}" in call.args[0] for call in run.call_args_list), 1)
 
     @patch("tools.build.subprocess.run")
