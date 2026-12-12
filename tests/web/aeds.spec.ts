@@ -5,6 +5,7 @@ import { decodeApiError, decodeFrame, encodeFrame, ProtocolError, readFrame } fr
 import { crc16, prepareAedsCrc } from '../../web/contracts/aeds-crc'
 import { AEDS_CRC_SLICES } from '../../web/contracts/aeds-crc.generated'
 import { v3Request } from '../../web/contracts/v3-transport'
+import { decodeBase64Bytes } from '../../web/contracts/wasm-bytes'
 import { PodWriter } from '../../web/contracts/binary'
 import {
   buildSiteTrafficCsv, decodeAdminSiteTraffic, decodeAdminSiteTrafficArticleDetail,
@@ -19,6 +20,14 @@ function referenceCrc16(payload: Uint8Array, crc = 0xffff): number {
   }
   return crc
 }
+
+test('Wasm byte decoder preserves every octet with zero, one or two padding characters', () => {
+  const source = Buffer.from(Array.from({ length: 258 }, (_, i) => i & 255))
+  for (const length of [256, 257, 258]) {
+    const input = source.subarray(0, length)
+    assert.deepEqual(decodeBase64Bytes(input.toString('base64')), new Uint8Array(input))
+  }
+})
 
 test('AEDS frame CRC covers unaligned slices and every trailing byte', () => {
   const storage = new Uint8Array(4104)

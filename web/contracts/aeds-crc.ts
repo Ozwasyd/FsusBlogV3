@@ -1,4 +1,5 @@
 import { AEDS_CRC_BASE64, AEDS_CRC_SLICES } from './aeds-crc.generated.ts';
+import { decodeBase64Bytes } from './wasm-bytes.ts';
 import { WireHeader } from './wire.generated.ts';
 
 const crcTable = (() => {
@@ -35,9 +36,9 @@ let loading: Promise<boolean> | undefined;
 let coldBytes = 0;
 
 async function instantiateCrc(): Promise<boolean> {
-  if (typeof WebAssembly === 'undefined' || typeof atob === 'undefined' ||
+  if (typeof WebAssembly === 'undefined' ||
       new Uint16Array(new Uint8Array([1, 0]).buffer)[0] !== 1) return false;
-  const binary = Uint8Array.from(atob(AEDS_CRC_BASE64), char => char.charCodeAt(0));
+  const binary = decodeBase64Bytes(AEDS_CRC_BASE64);
   const { instance } = await WebAssembly.instantiate(binary);
   const { memory, update } = instance.exports as unknown as {
     memory: WebAssembly.Memory;
