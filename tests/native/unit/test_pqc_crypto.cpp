@@ -738,6 +738,27 @@ void test_pqc_tls13_tcp_and_x509() {
         // The first record crosses a read boundary. The same read then carries
         // additional full records and may straddle the binary output capacity.
         if (last == FinalRecord::BadTag) {
+            {
+                // One byte completes a previous record. The rest of this
+                // single wire window is a second complete, authenticated record.
+                constexpr auto window = Server::kMaxRecordPlaintext + Server::kRecordOverhead;
+                const auto pair = as_bytes(big_req).first(2 * Server::kMaxRecordPlaintext - 1);
+                std::vector<std::uint8_t> binary(2 * window + 1, 0xa5);
+                std::string overflow;
+                std::size_t end = 0;
+                c2s.clear();
+                cli.encrypt_app_data(pair, c2s);
+                require(c2s.size() == 2 * window - 1 &&
+                        srv.feed_encrypted_into(std::span(c2s).first(window - 1), binary.data(), end,
+                                                2 * window, overflow, srv_ack) &&
+                        !end && overflow.empty() && srv.has_partial_input(),
+                        "Retain a partial record without exposing its plaintext");
+                require(srv.feed_encrypted_into(std::span(c2s).last(window), binary.data(), end,
+                                                2 * window, overflow, srv_ack) &&
+                        !srv.has_partial_input() && end == pair.size() && overflow.empty() &&
+                        binary.back() == 0xa5 && std::ranges::equal(std::span(binary).first(end), pair),
+                        "One HTTP/1 receive window can authenticate almost two plaintext records");
+            }
             for (std::size_t cap : {0, 1, 15, 16383, 16384, 16385, 16401, 32768, 40000, 40001}) {
                 std::vector<std::uint8_t> binary(cap + 2, 0xa5);
                 std::string overflow;

@@ -139,6 +139,28 @@ public:
         return [this, wire = std::move(wire), cut] { socket_.write_all(std::span(wire).subspan(cut)); };
     }
 
+    // Only for a warmed HTTP/1 connection after draining the previous
+    // reply. Deliver fragments well inside the 250 ms fixed read deadline.
+    void expect_record_timeout(std::span<const std::uint8_t> bytes) {
+        tx_.clear();
+        client_.encrypt_app_data(bytes, tx_);
+        require(tx_.size() > 47, "Keep the TLS record incomplete throughout the watchdog");
+        socket_.write_all(std::span(tx_).first(7));
+        for (std::size_t i = 7; i < 47; ++i) {
+            bool blocked = false;
+            if (socket_.poll_readable(40)) {
+                const auto n = socket_.try_read(rx_, blocked);
+                require(n <= 0, "No response to a partial TLS record");
+                if (!blocked) return;
+            }
+            // The last fragment may race a close. The caller checks the
+            // server's eviction counter to distinguish a timeout from an error.
+            if (socket_.try_write(std::span(tx_).subspan(i, 1), blocked) < 0) return;
+            require(!blocked, "Write a single loopback TLS fragment");
+        }
+        throw std::runtime_error("TLS fragments renewed a fixed read deadline");
+    }
+
     void send_close_notify() {
         tx_.clear();
         client_.append_close_notify(tx_);

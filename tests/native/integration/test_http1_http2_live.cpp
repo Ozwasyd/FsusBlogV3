@@ -234,8 +234,7 @@ void test_http1_tls_record_deadline() {
     // The next record cannot be processed until the first request's worker finishes.
     worker.begin_record(ping, 3, as_bytes("GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     require(entered.try_acquire_for(5s), "Worker started");
-    split.begin_record(ping, 7);
-    closed(split); // Use actual timeout expiry as the barrier, without a timing guess.
+    split.expect_record_timeout(ping);
     require(server.stats().slow_clients_evicted_total == 1, "Only the incomplete record expires");
     resume.release();
     reply(worker);
@@ -546,7 +545,8 @@ void test_http1_tls_input_lifetime() {
     router.add(http::Method::Get, "/mark/{id}", [](const http::Request& req) {
         if (req.path == "/mark/wide") {
             const auto field = req.header("X-Wide").value_or("");
-            if (field.size() != fill || field.find_first_not_of(field.front()) != field.npos)
+            if (field.empty() || field.size() != (field.front() == 'L' ? fill : fill - 256) ||
+                field.find_first_not_of(field.front()) != field.npos)
                 return http::Response::text("corrupt header", 500);
             return http::Response::text(std::string(1, field.front()));
         }
@@ -615,9 +615,11 @@ void test_http1_tls_input_lifetime() {
                            "Content-Length: {}\r\n\r\n", id, size);
     };
 
-    // Finish one maximum-size record and supply the next in the same write.
+    // The second record leaves room in one read for the end of the first.
     // A reply on the preceding record proves the first read has taken place.
-    const auto wide = [&](char c) { return std::string(wide_start) + std::string(fill, c) + "\r\n\r\n"; };
+    const auto wide = [&](char c) {
+        return std::string(wide_start) + std::string(c == 'L' ? fill : fill - 256, c) + "\r\n\r\n";
+    };
     auto finish_wide = client.begin_record(as_bytes(wide('L') + wide('R')),
         record + tls::Tls13TcpServer::kRecordOverhead - 1,
         as_bytes("GET /mark/before HTTP/1.1\r\nHost: localhost\r\n\r\n"));
