@@ -335,7 +335,7 @@ class WasmFunc:
     def i32x4_splat(self) -> None: self.simd_op(0x11)
     def i8x16_splat(self) -> None: self.simd_op(0x0F)
     def i8x16_eq(self) -> None: self.simd_op(0x23)
-    def i8x16_lt_u(self) -> None: self.simd_op(0x26)
+    def i8x16_lt_s(self) -> None: self.simd_op(0x25)
     def i8x16_bitmask(self) -> None: self.simd_op(0x64)
     def i8x16_sub(self) -> None: self.simd_op(0x71)
     def i32x4_extract_lane(self, lane: int) -> None:
@@ -3038,17 +3038,28 @@ def build_fn_fspk_accumulate_df(bsearch_idx: int) -> WasmFunc:
     return f
 
 
-def emit_fspk_word_masks(f: WasmFunc, raw: int, lower: int, upper: int, digit: int, word: int, boundary: int) -> None:
-    def classify(start: str, size: int, dest: int) -> None:
-        f.get(raw); f.i32_const(ord(start)); f.i8x16_splat(); f.i8x16_sub()
-        f.i32_const(size); f.i8x16_splat(); f.i8x16_lt_u(); f.i8x16_bitmask(); f.set(dest)
+def emit_fspk_byte_mask(f: WasmFunc, raw: int, lo: int, hi: int) -> None:
+    """Emit one bit per byte in the inclusive range, for ASCII and UTF-8 classifiers."""
+    assert 0 <= lo <= hi <= 255 and hi - lo < 255
+    f.get(raw)
+    if lo == hi:
+        f.i32_const(lo); f.i8x16_splat(); f.i8x16_eq()
+    else:
+        # Subtract modulo 256 to map [lo, hi] to the bottom of the signed
+        # byte range. Continuation bytes (0x80..0xBF) need no subtraction.
+        if lo != 128:
+            f.i32_const(lo - 128); f.i8x16_splat(); f.i8x16_sub()
+        f.i32_const(hi - lo + 1 - 128); f.i8x16_splat(); f.i8x16_lt_s()
+    f.i8x16_bitmask()
 
+
+def emit_fspk_word_masks(f: WasmFunc, raw: int, lower: int, upper: int, digit: int, word: int, boundary: int) -> None:
     def previous(mask: int) -> None:
         f.get(mask); f.i32_const(1); f.i32_shl()
 
-    classify('a', 26, lower)
-    classify('A', 26, upper)
-    classify('0', 10, digit)
+    emit_fspk_byte_mask(f, raw, ord('a'), ord('z')); f.set(lower)
+    emit_fspk_byte_mask(f, raw, ord('A'), ord('Z')); f.set(upper)
+    emit_fspk_byte_mask(f, raw, ord('0'), ord('9')); f.set(digit)
     f.get(upper); f.get(lower); f.i32_or(); f.get(digit); f.i32_or(); f.set(word)
 
     # Subword transitions: digit change, lower-to-upper, or the last capital before lowercase.
@@ -3058,34 +3069,48 @@ def emit_fspk_word_masks(f: WasmFunc, raw: int, lower: int, upper: int, digit: i
 
 
 def build_fn_fspk_separator_subset() -> WasmFunc:
-    """Accept only ASCII and a narrow set of UTF-8 triples that remain separators after NFKC.
+    """Accept only ASCII and UTF-8 sequences for a subset of characters that remain separators after NFKC.
 
-    Read 14 bytes per iteration with two lookahead lanes. All fields have the same
-    leading zero and 15 trailing zeroes as the prefix kernels.
+    Validate 14 bytes per iteration with two lookahead lanes. The field
+    has one leading and 15 trailing zeroes. Return -1 on rejection or the
+    length of the suffix to search, possibly zero for a separator-only field.
     """
     f = WasmFunc([I32, I32], [I32])
     ptr, length = range(2)
     raw = f.alloc_local(V128)
+    tail = f.alloc_local(I32)
+    short = f.alloc_local(I32)
     end, high, lead, cont, carry, expected, rare = (f.alloc_local(I32) for _ in range(7))
 
     def reject_if() -> None:
-        f.if_(); f.i32_const(0); f.ret(); f.end()
+        f.if_(); f.i32_const(-1); f.ret(); f.end()
 
     def mask(lo: int, hi: int) -> None:
-        f.get(raw); f.i32_const(lo); f.i8x16_splat()
-        if lo == hi:
-            f.i8x16_eq()
-        else:
-            f.i8x16_sub(); f.i32_const(hi - lo + 1); f.i8x16_splat(); f.i8x16_lt_u()
-        f.i8x16_bitmask()
+        emit_fspk_byte_mask(f, raw, lo, hi)
+
+    def pair(first: int, lo: int, hi: int) -> None:
+        mask(first, first); mask(lo, hi); f.i32_const(1); f.i32_shr_u(); f.i32_and()
 
     def triple(first: int, second: int, *last: tuple[int, int]) -> None:
-        mask(first, first); mask(second, second); f.i32_const(1); f.i32_shr_u(); f.i32_and()
+        pair(first, second, second)
         for i, (lo, hi) in enumerate(last):
             mask(lo, hi)
             if i:
                 f.i32_or()
         f.i32_const(2); f.i32_shr_u(); f.i32_and()
+
+    def remove_triples() -> None:
+        # The top of the stack is the mask of recognized starts.
+        f.i32_const(-1); f.i32_xor(); f.get(rare); f.i32_and(); f.set(rare)
+
+    def remove_pairs() -> None:
+        # Only starts in the current 14 lanes can cancel a second
+        # continuation. The two lookahead lanes belong to the next block.
+        f.get(rare); f.i32_and(); f.tee(short); f.get(lead); f.i32_xor(); f.set(lead)
+        f.get(short); f.get(rare); f.i32_xor(); f.set(rare)
+
+    def done_if_classified() -> None:
+        f.get(rare); f.i32_eqz(); f.br_if(0)
 
     f.get(length); f.i32_const(2048); f.i32_gt_u(); reject_if()
     f.get(ptr); f.get(length); f.i32_add(); f.set(end)
@@ -3094,27 +3119,99 @@ def build_fn_fspk_separator_subset() -> WasmFunc:
     f.get(ptr); f.v128_load(offset=1, align=0); f.tee(raw); f.i8x16_bitmask()
     f.i32_const(0x3fff); f.i32_and(); f.tee(high); f.get(carry); f.i32_or(); f.if_()
 
-    # Continuations must be exactly the two lanes after every lead, including
-    # obligations from the preceding block. A final nonzero carry is truncation.
-    mask(0x80, 0xbf); f.i32_const(0x3fff); f.i32_and(); f.tee(cont); f.get(high); f.i32_xor(); f.set(lead)
-    f.get(lead); f.i32_const(1); f.i32_shl(); f.get(lead); f.i32_const(2); f.i32_shl(); f.i32_or()
+    # Every lead requires one continuation. Remove validated two-byte starts
+    # from lead before adding its second obligation. Only the validated F0
+    # group contributes a third. Carry all remaining obligations across blocks.
+    mask(0x80, 0xbf); f.i32_const(0x3fff); f.i32_and(); f.tee(cont); f.get(high); f.i32_xor(); f.tee(lead)
+    f.i32_const(1); f.i32_shl(); f.set(expected)
+
+    # Classify every lead. Early exits from this block still check the
+    # continuation mask below, including obligations from the previous block.
+    f.block()
+    # U+4E00..U+9FFF is E4 B8..BF xx or E5..E9 xx xx.
+    f.get(lead); mask(0xe5, 0xe9); pair(0xe4, 0xb8, 0xbf); f.i32_or()
+    f.i32_const(-1); f.i32_xor(); f.i32_and(); f.set(rare)
+    done_if_classified()
+
+    # U+00C0..U+00FF and U+0400..U+047F use all 64 continuations.
+    mask(0xc3, 0xc3); mask(0xd0, 0xd1); f.i32_or()
+    remove_pairs()
+    done_if_classified()
+
+    # CJK and fullwidth punctuation.
+    triple(0xe3, 0x80, (0x80, 0x9f))
+    triple(0xef, 0xbc, (0x81, 0x8f), (0x9a, 0xa0), (0xbb, 0xbf)); f.i32_or()
+    remove_triples()
+    done_if_classified()
+
+    # Hiragana and Katakana without combining marks or expansions.
+    mask(0xe3, 0xe3); f.get(rare); f.i32_and(); f.if_()
+    triple(0xe3, 0x81, (0x81, 0xbf))
+    triple(0xe3, 0x82, (0x80, 0x96), (0x9d, 0x9e), (0xa0, 0xbf)); f.i32_or()
+    triple(0xe3, 0x83, (0x80, 0xbe)); f.i32_or()
+    remove_triples()
+    f.end()
+
+    # Precomposed Hangul, U+AC00..U+D7A3.
+    mask(0xea, 0xed); f.get(rare); f.i32_and(); f.if_()
+    pair(0xea, 0xb0, 0xbf)
+    mask(0xeb, 0xec); f.i32_or()
+    pair(0xed, 0x80, 0x9d); f.i32_or()
+    triple(0xed, 0x9e, (0x80, 0xa3)); f.i32_or()
+    remove_triples()
+    f.end()
+    done_if_classified()
+
+    # Selected dashes, quotation marks, ellipsis, narrow no-break space
+    # and the rest of fullwidth ASCII punctuation.
+    triple(0xe2, 0x80, (0x92, 0x95), (0x98, 0xa2), (0xa6, 0xa6), (0xaf, 0xaf))
+    triple(0xef, 0xbd, (0x80, 0x80), (0x9b, 0x9e)); f.i32_or()
+    remove_triples()
+    done_if_classified()
+
+    # U+00A0, U+00AB, U+00BB and U+0152..U+0153.
+    mask(0xc2, 0xc2)
+    mask(0xa0, 0xa0); mask(0xab, 0xab); f.i32_or(); mask(0xbb, 0xbb); f.i32_or()
+    f.i32_const(1); f.i32_shr_u(); f.i32_and()
+    pair(0xc5, 0x92, 0x93); f.i32_or()
+    remove_pairs()
+
+    # Only U+1F600..U+1F6BF remains. The third byte is in this vector
+    # even at lane 13. The fourth must be a continuation in any block.
+    triple(0xf0, 0x9f, (0x98, 0x9a))
+    f.i32_const(-1); f.i32_xor(); f.get(rare); f.i32_and(); reject_if()
+    f.get(rare); f.i32_const(3); f.i32_shl(); f.get(expected); f.i32_or(); f.set(expected)
+    f.end()
+
+    # Even a block of nothing but Han characters must satisfy this exact
+    # continuation mask. Any carry beyond the final block is truncation.
+    f.get(lead); f.i32_const(2); f.i32_shl(); f.get(expected); f.i32_or()
     f.get(carry); f.i32_or(); f.tee(expected); f.i32_const(0x3fff); f.i32_and(); f.get(cont); f.i32_ne(); reject_if()
     f.get(expected); f.i32_const(14); f.i32_shr_u(); f.set(carry)
+    f.else_()
+    # This block has no outstanding continuation and all fourteen bytes
+    # are ASCII. Once the counter's start is known, check longer ASCII runs.
+    ascii_run = 48
+    f.get(tail); f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(14 + ascii_run); f.i32_ge_u(); f.if_()
+    f.get(ptr); f.v128_load(offset=15, align=0)
+    for delta in range(16, ascii_run, 16):
+        f.get(ptr); f.v128_load(offset=15 + delta, align=0); f.v128_or()
+    f.i8x16_bitmask(); f.i32_eqz(); f.if_()
+    f.get(ptr); f.i32_const(ascii_run); f.i32_add(); f.set(ptr)
+    f.end(); f.end(); f.end()
+    f.end()  # high bytes or pending continuations
 
-    # U+4E00..U+9FFF is E4 B8..BF xx or E5..E9 xx xx.
-    f.get(lead); mask(0xe5, 0xe9); mask(0xe4, 0xe4); mask(0xb8, 0xbf)
-    f.i32_const(1); f.i32_shr_u(); f.i32_and(); f.i32_or()
-    f.i32_const(-1); f.i32_xor(); f.i32_and(); f.tee(rare); f.if_()
-    # U+3000..U+3002 and fullwidth ASCII punctuation only. Fullwidth digits
-    # and letters must fall back to the host's strict decoder and NFKC path.
-    triple(0xe3, 0x80, (0x80, 0x82))
-    triple(0xef, 0xbc, (0x81, 0x8f), (0x9a, 0xa0), (0xbb, 0xbf)); f.i32_or()
-    triple(0xef, 0xbd, (0x80, 0x80), (0x9b, 0x9e)); f.i32_or()
-    f.i32_const(-1); f.i32_xor(); f.get(rare); f.i32_and(); reject_if()
+    # No ASCII word can start before the first block containing '0'..'z'.
+    # The two lookahead bytes are part of the field or its zero padding.
+    f.get(tail); f.i32_eqz(); f.if_()
+    mask(0x30, 0x7a); f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.set(tail)
     f.end(); f.end()
     f.get(ptr); f.i32_const(14); f.i32_add(); f.set(ptr)
     f.br(0); f.end(); f.end()
-    f.get(carry); f.i32_eqz()
+    f.get(carry); reject_if()
+    f.get(tail)
     return f
 
 
@@ -3122,8 +3219,13 @@ def build_fn_fspk_prefix_entry(arity: int, kernel: int, verify: int | None = Non
     """Only a successful internal check can disable the core's high-byte rejection."""
     f = WasmFunc([I32] * arity, [I32])
     if verify is not None:
-        f.get(0); f.get(1); f.call(verify); f.i32_eqz()
+        tail = f.alloc_local(I32)
+        f.get(0); f.get(1); f.call(verify); f.tee(tail); f.i32_const(0); f.i32_lt_s()
         f.if_(); f.i32_const(-1); f.ret(); f.end()
+        # The previous byte is a separator or the original zero pad.
+        # Run even an empty suffix to initialize every counter.
+        f.get(0); f.get(1); f.i32_add(); f.get(tail); f.i32_sub(); f.set(0)
+        f.get(tail); f.set(1)
     for i in range(arity):
         f.get(i)
     f.i32_const(-1 if verify is None else 0); f.call(kernel)

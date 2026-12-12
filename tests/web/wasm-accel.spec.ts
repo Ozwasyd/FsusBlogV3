@@ -792,6 +792,11 @@ test('Short prefix counts match independent word and subword splits in each fiel
     'Reader１２３混排xREaR1234567890 Ｒｅ\u0301ader re\u0301ader',
     '中文xReader１２３xRea1234567890 Ⓡeader ℜead 𝑅ead ⑨99',
     'xReader'.repeat(4) + ' \u4dffRea\ua000Rea\u3003Rea\uff00Rea\uff5fRea',
+    'ÀReader界xReaÿx991ёReµx999값Reader「学習」ヨxBBbc…rReader',
+    'ÀReader—xReaÿx991ёReЯx999값Reader「学習」ヨxBBbc〃rReader',
+    '«\u202fŒuvre… Reader\u00a0x991\u202f» 富士山🗻Reader😀Rea\u0301der',
+    '«\u202fŒuvre… Reader\u00a0x991\u202f» 旅行🚅Reader😀Rea🚿99b',
+    'ДxReaderエ\u3099x999값ｘＲｅａｄｅｒ，“Reader”\u1100\u1161xRea',
     'ZZZBBBabc0a00x99aa x9XbbB XBb 0a1 b1a3',
   ]
   const docs = words.map((value, index) => ({
@@ -881,6 +886,58 @@ test('Wasm prefix kernels match word boundaries across every SIMD lane and table
   const hits = new Uint32Array(1)
   assert.ok(count(enc.encode('Reader'), hits))
   assert.equal(hits[0], 1)
+})
+
+test('Wasm prefix separators validate all UTF-8 widths across blocks before publishing counts', () => {
+  const enc = new TextEncoder()
+  const group = ['re', '9', 'b', '0', 'x', '99', 'bb', 'z']
+  const separators = 'Àÿ\u0400\u047f\u2012\u2015\u2018\u2022〃\u301fぁゖゝゞ゠ヾ가힣\u00a0«»Œœ…\u202f😀🚿'
+  const outside = '¿Ā\u03ff\u0480\u2011\u2016\u2017\u2023〠\u3040\u3097ゟヿ\uabff\ud7a4\u1100\u3099ªºĲſ\u200d\ufe0f\u{1f5ff}\u{1f6c0}'
+  const invalid = [
+    ...Array.from(outside, ch => enc.encode(ch)),
+    [0xc3], [0xd0, 0xc3, 0x80], [0xd1, 0x80, 0x80], [0xed, 0x9e], [0xe3, 0x82, 0x41],
+    [0xf0, 0x9f], [0xf0, 0x9f, 0x98], [0xf0, 0x9f, 0x9a, 0x41], [0xf0, 0x9f, 0x98, 0x80, 0x80],
+  ]
+  for (const size of [1, 2, 8]) {
+    const list = group.slice(0, size)
+    const count = prepareFspkPrefixesWasm(list)!
+    const hits = new Uint32Array(size)
+    const long = enc.encode('Reader'.repeat(80) + '字')
+    hits.fill(999)
+    for (let at = 28; at < 90; at++) {
+      const byte = long[at]
+      long[at] = 0x80
+      assert.equal(count(long, hits), false)
+      long[at] = byte
+    }
+    assert.deepEqual(hits, new Uint32Array(size).fill(999))
+    for (const text of ['中'.repeat(680) + 'xReader9', '😀'.repeat(511) + 'Read', '😀'.repeat(512)]) {
+      const run = enc.encode(text)
+      assert.equal(run.length, 2048)
+      assert.ok(count(run, hits))
+      assert.deepEqual([...hits], list.map(p => referencePrefixHits(text, p)))
+    }
+    for (let i = 0; i < 14; i++) {
+      const lead = ' '.repeat(i)
+      for (const field of [
+        separators, 'ЯReaderが9xÀxBBbc가Rea', separators + 'Reader999', '😀«Œuvre…»🚀Reader',
+        separators + '0AÀzZÿ9BB＃0ÅzÀ9', separators + 'zzz 00X xReader xBBbc',
+      ]) {
+        hits.fill(999)
+        assert.ok(count(enc.encode(lead + field), hits))
+        assert.deepEqual([...hits], list.map(p => referencePrefixHits(field, p)))
+      }
+      // Reject late tails both with and without an earlier ASCII word candidate.
+      for (const field of [separators, 'Reader' + separators, 'Reader'.repeat(48)]) {
+        const before = enc.encode(lead + field)
+        hits.fill(999)
+        for (const tail of invalid) {
+          assert.equal(count(new Uint8Array([...before, ...tail]), hits), false)
+        }
+        assert.deepEqual(hits, new Uint32Array(size).fill(999))
+      }
+    }
+  }
 })
 
 test('Wasm prefix counts reject partial fields and invalid buffers without publishing results', () => {
