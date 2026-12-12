@@ -401,6 +401,7 @@ def emit_crc_fold(f: WasmFunc, ptr: int, length: int, end_ptr: int, crc: int, wi
     assert width % 32 == 0
     state = [f.alloc_local(V128) for _ in range(width // 16)]
     nibbles = [f.alloc_local(V128) for _ in range(4)]
+    mask = f.alloc_local(V128)
     maps = crc_fold_tables(width)
     # A 128-byte stride has two all-zero maps and two identical maps.
     constants = {table: f.alloc_local(V128) for table in dict.fromkeys(maps) if any(table)}
@@ -414,6 +415,8 @@ def emit_crc_fold(f: WasmFunc, ptr: int, length: int, end_ptr: int, crc: int, wi
     f.i32_const(2 * width)
     f.i32_sub()
     f.set(last)
+    f.v128_const_i32x4(0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F)
+    f.set(mask)
     for table, local in constants.items():
         f.simd_op(0x0C)
         f.raw(table)
@@ -442,7 +445,7 @@ def emit_crc_fold(f: WasmFunc, ptr: int, length: int, end_ptr: int, crc: int, wi
             if i & 1:
                 f.i32_const(4)
                 f.i32x4_shr_u()
-            f.v128_const_i32x4(0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F)
+            f.get(mask)
             f.v128_and()
             f.set(nibbles[i])
         for i in range(2):

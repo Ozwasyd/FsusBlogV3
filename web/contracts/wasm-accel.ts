@@ -1,3 +1,4 @@
+import { decodeBase64Bytes } from './wasm-bytes.ts';
 import {
   WASM_ACCEL_BASE64,
   WASM_ACCEL_DATA_OFFSET,
@@ -91,15 +92,6 @@ let cachedRuntime: WasmRuntime | false | undefined;
 let modulePromise: Promise<WebAssembly.Module | null> | null = null;
 let initPromise: Promise<WasmRuntime | null> | null = null;
 let syncAttempted = false;
-
-function decodeBase64Bytes(b64: string): Uint8Array<ArrayBuffer> {
-  const fromB64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }).fromBase64;
-  if (typeof fromB64 === 'function') return fromB64(b64);
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
 
 function buildRuntime(inst: WebAssembly.Instance): WasmRuntime {
   const exports = inst.exports as unknown as WasmAccelExports;

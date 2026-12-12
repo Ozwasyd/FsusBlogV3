@@ -123,6 +123,37 @@ async function verifyGuestAuthority(page, trace, expected, standalonePasskeyRequ
   verifyPasskeyRequests(trace, standalonePasskeyRequests, since)
 }
 
+async function verifyPendingCommentJump(page, trace) {
+  await page.goto('about:blank')
+  trace.urls.length = 0
+  const roots = `${job.origin}/api/binary/comment/${job.article}`
+  let resume
+  const gate = new Promise(resolve => { resume = resolve })
+  await page.route(roots, async route => {
+    await gate
+    await route.continue()
+  }, { times: 1 })
+  try {
+    await Promise.all([page.waitForRequest(roots), page.goto(url, { waitUntil: 'domcontentloaded' })])
+    await page.evaluate(() => new Promise(resolve => {
+      window.addEventListener('hashchange', () => resolve(), { once: true })
+      location.hash = '#article-comments-title'
+    }))
+  } finally {
+    resume()
+  }
+  await expect(page.locator(rootComment)).toBeVisible()
+  assert.equal(trace.urls.filter(href => href === roots).length, 1)
+  await verifyGuestAuthority(page, trace, [authorityPath], 0)
+
+  // A different target still loads context and returning to the list reads fresh roots.
+  await page.evaluate(hash => { location.hash = hash }, commentLink)
+  await expect(page.locator(commentLink)).toBeFocused()
+  await Promise.all([page.waitForResponse(roots), page.locator('[data-comment-all]').click()])
+  await expect(page.locator(rootComment)).toBeVisible()
+  assert.equal(trace.urls.filter(href => href === roots).length, 2)
+}
+
 async function verifyAuthorityFallbacks(page, trace) {
   for (const [status, expected] of [[404, [authorityPath, ...legacyGuest]], [403, [authorityPath]]]) {
     await page.goto('about:blank')
@@ -488,6 +519,7 @@ async function verify() {
   noVue(trace.urls)
   assert.equal(articleDetailRequests(trace), 0)
   if (pilot) {
+    await verifyPendingCommentJump(page, trace)
     await page.goto('about:blank')
     trace.urls.length = 0
     await initial(page, commentLink, commentLink)

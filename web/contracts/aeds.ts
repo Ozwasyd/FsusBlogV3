@@ -142,10 +142,13 @@ export async function readFrame(
       } else {
         if (!chunk.length) continue;
         if (!payload || end > payload.length) {
-          // Do not reserve 4 MiB just because a peer sent a large length field.
-          // Round to receive windows. The first chunk usually includes a 16-byte
-          // header, which otherwise leaves the last few bytes needing another copy.
-          const capacity = Math.min(header.length, Math.ceil(end / 16384) * 65536);
+          // Keep the receive budget, but work backwards from the final size
+          // to avoid copying an almost complete frame for its last few bytes.
+          const budget = Math.ceil(end / 16384) * 65536;
+          let capacity = header.length;
+          // Round down to the last receive window before that size fits.
+          // The result is at least end and less than a quarter of the old size.
+          while (capacity > budget) capacity = Math.floor((capacity - 1) / 65536) * 16384;
           const next = new Uint8Array(capacity);
           if (payload) next.set(payload.subarray(0, received));
           payload = next;
