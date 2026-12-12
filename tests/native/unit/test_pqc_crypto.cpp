@@ -1110,6 +1110,12 @@ void test_phase31_pqc_asm_and_stitched_siv() {
             std::uint8_t rem_or = 0;
             for (auto b : out) rem_or |= b;
             check(rem_or == 0u, "Tampered stitched SIV open scrubs output buffer completely");
+            if (!ct.empty()) {
+                ct.back() ^= 1;
+                check(!siv.open(nonce, aad, ct, tag, ct.data()) &&
+                      std::ranges::all_of(ct, [](auto b) { return b == 0; }),
+                      "Rejected in-place SIV open wipes every byte after ciphertext tail corruption");
+            }
         }
         siv.wipe();
     }

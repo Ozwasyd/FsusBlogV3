@@ -3902,9 +3902,9 @@ std::vector<std::uint8_t> aes128_gcm_seal(
     std::span<const std::uint8_t> plaintext,
     std::span<const std::uint8_t> aad,
     std::array<std::uint8_t, 16>& out_tag) {
+    std::vector<std::uint8_t> ct(plaintext.size());
     AesGcmContext ctx;
     ctx.init_aes128(key);
-    std::vector<std::uint8_t> ct(plaintext.size());
     ctx.seal(nonce, aad, plaintext, ct.data(), out_tag);
     ctx.wipe();
     return ct;
@@ -3916,9 +3916,9 @@ std::optional<std::vector<std::uint8_t>> aes128_gcm_open(
     std::span<const std::uint8_t> ciphertext,
     std::span<const std::uint8_t> aad,
     std::span<const std::uint8_t, 16> tag) {
+    std::vector<std::uint8_t> pt(ciphertext.size());
     AesGcmContext ctx;
     ctx.init_aes128(key);
-    std::vector<std::uint8_t> pt(ciphertext.size());
     const bool ok = ctx.open(nonce, aad, ciphertext, tag, pt.data());
     ctx.wipe();
     if (!ok) return std::nullopt;
@@ -3931,9 +3931,9 @@ std::vector<std::uint8_t> aes256_gcm_seal(
     std::span<const std::uint8_t> plaintext,
     std::span<const std::uint8_t> aad,
     std::array<std::uint8_t, 16>& out_tag) {
+    std::vector<std::uint8_t> ct(plaintext.size());
     AesGcmContext ctx;
     ctx.init_aes256(key);
-    std::vector<std::uint8_t> ct(plaintext.size());
     ctx.seal(nonce, aad, plaintext, ct.data(), out_tag);
     ctx.wipe();
     return ct;
@@ -3945,9 +3945,9 @@ std::optional<std::vector<std::uint8_t>> aes256_gcm_open(
     std::span<const std::uint8_t> ciphertext,
     std::span<const std::uint8_t> aad,
     std::span<const std::uint8_t, 16> tag) {
+    std::vector<std::uint8_t> pt(ciphertext.size());
     AesGcmContext ctx;
     ctx.init_aes256(key);
-    std::vector<std::uint8_t> pt(ciphertext.size());
     const bool ok = ctx.open(nonce, aad, ciphertext, tag, pt.data());
     ctx.wipe();
     if (!ok) return std::nullopt;

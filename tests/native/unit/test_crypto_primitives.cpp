@@ -370,6 +370,23 @@ void test_low_level_primitives_and_crypto() {
                       "AES-GCM respects unaligned output bounds");
             }
             check(to_lower_hex(digest.finalize()) == expected, "AES-GCM reference length sweep");
+            // The tag mask uses 16 bytes of the first 64-byte batch. Put
+            // the TLS trailer just before, at and after two refill points.
+            for (std::size_t n : {0uz, 47uz, 48uz, 49uz, 111uz, 112uz, 113uz}) {
+                const auto src = input.subspan(3, n + 1);
+                const auto auth = input.subspan(123, 5);
+                write_u32_be(nonce.data() + 8, static_cast<std::uint32_t>(n));
+                context.seal(nonce, auth, src, cipher.data(), tag);
+                std::array<std::span<const std::uint8_t>, 115> fragments{};
+                for (std::size_t i = 0; i < n; ++i) fragments[i + 1] = src.subspan(i, 1);
+                std::array<std::uint8_t, 16> other{};
+                plain[0] = plain[n + 2] = 0xa5;
+                context.seal_with_trailer(nonce, auth, std::span(fragments).first(n + 2),
+                                          src.back(), plain.data() + 1, other);
+                check(other == tag && std::ranges::equal(std::span(cipher).first(n + 1),
+                                                        std::span(plain).subspan(1, n + 1)) &&
+                      plain[0] == 0xa5 && plain[n + 2] == 0xa5, "TLS trailer spans the exact GCM refill boundary");
+            }
             context.wipe();
         };
         crypto::AesGcmContext ctx;
