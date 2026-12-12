@@ -2128,6 +2128,117 @@ struct detail::UdpReceiveState {
     sockaddr_storage addrs[MaxBatch];
 #endif
 
+#if defined(__linux__) && defined(MSG_WAITFORONE) && defined(UDP_GRO) && defined(SOL_UDP)
+    // A single recvmmsg entry may contain many datagrams. Keep its bytes in
+    // place until all of the original datagrams have been handed to the reader.
+    struct Coalesced {
+        static constexpr std::size_t Payload = 65536;
+        // Stagger adjacent payload starts instead of mapping all headers to
+        // the same L1 cache set on machines with 64-byte lines.
+        static constexpr std::size_t Stride = Payload + 64;
+        struct Control {
+            alignas(cmsghdr) unsigned char storage[CMSG_SPACE(sizeof(int))];
+        };
+        Control control[MaxBatch];
+        std::unique_ptr<std::uint8_t[]> storage;
+        int fd = -1;
+        std::size_t capacity = 0;
+        std::size_t next = 0, end = 0, offset = 0;
+        std::size_t segment = 0;
+        UdpEndpoint peer;
+
+        // Linux supplies one int for UDP_GRO. No ancillary data means
+        // an ordinary datagram, including a legitimate empty datagram.
+        static std::optional<std::size_t> segment_size(msghdr& header, std::size_t length) noexcept {
+            if (header.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return std::nullopt;
+            if (header.msg_controllen == 0) return length;
+            const auto* control = CMSG_FIRSTHDR(&header);
+            if (!control || control->cmsg_level != SOL_UDP || control->cmsg_type != UDP_GRO ||
+                control->cmsg_len != CMSG_LEN(sizeof(int)) || control->cmsg_len > header.msg_controllen) {
+                return std::nullopt;
+            }
+            int size = 0;
+            std::memcpy(&size, CMSG_DATA(control), sizeof(size));
+            if (size <= 0 || static_cast<std::size_t>(size) > length) return std::nullopt;
+            return static_cast<std::size_t>(size);
+        }
+
+        std::size_t drain(mmsghdr* msgs, std::span<UdpPacketMeta> output) noexcept {
+            std::size_t written = 0;
+            while (written < output.size() && next < end) {
+                auto& msg = msgs[next];
+                auto& header = msg.msg_hdr;
+                const std::size_t length = msg.msg_len;
+                auto& packet = output[written++];
+                if (!offset) {
+                    sockaddr_to_udp_endpoint(*static_cast<sockaddr_storage*>(header.msg_name), packet.peer);
+                    const auto size = segment_size(header, length);
+                    header.msg_namelen = sizeof(sockaddr_storage);
+                    header.msg_flags = 0;
+                    header.msg_controllen = sizeof(control[0].storage);
+                    if (!size) {
+                        packet.truncated = true;
+                        packet.size = 0;
+                        packet.data = nullptr;
+                        ++next;
+                        continue;
+                    }
+                    segment = *size;
+                    if (segment < length) peer = packet.peer;
+                } else {
+                    packet.peer = peer;
+                }
+                const auto n = std::min(segment, length - offset);
+                packet.truncated = n > capacity;
+                packet.size = packet.truncated ? 0 : n;
+                packet.data = packet.truncated ? nullptr : static_cast<std::uint8_t*>(header.msg_iov->iov_base) + offset;
+                offset += n;
+                if (offset == length) {
+                    offset = 0;
+                    ++next;
+                }
+            }
+            return written;
+        }
+    };
+    std::unique_ptr<Coalesced> gro;
+#endif
+
+    bool enable_coalescing(int fd) noexcept {
+#if defined(__linux__) && defined(MSG_WAITFORONE) && defined(UDP_GRO) && defined(SOL_UDP)
+        if (gro) return fd == gro->fd;
+        if (fd < 0 || !count) return false;
+        std::unique_ptr<Coalesced> next(new (std::nothrow) Coalesced);
+        if (!next) return false;
+        next->capacity = iovs[0].iov_len;
+        next->fd = fd;
+        // Keep the ordinary receive width even on a GRO socket. A short
+        // raw batch would force extra ACKs for unsegmented traffic.
+        next->storage.reset(new (std::nothrow) std::uint8_t[Coalesced::Stride * count]);
+        if (!next->storage) return false;
+        const int on = 1;
+        if (::setsockopt(fd, SOL_UDP, UDP_GRO, &on, sizeof(on)) != 0) return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            iovs[i] = {next->storage.get() + i * Coalesced::Stride, Coalesced::Payload};
+            msgs[i].msg_hdr.msg_control = next->control[i].storage;
+            msgs[i].msg_hdr.msg_controllen = sizeof(next->control[i].storage);
+        }
+        gro = std::move(next);
+        return true;
+#else
+        (void)fd;
+        return false;
+#endif
+    }
+
+    [[nodiscard]] bool buffered() const noexcept {
+#if defined(__linux__) && defined(MSG_WAITFORONE) && defined(UDP_GRO) && defined(SOL_UDP)
+        return gro && gro->next < gro->end;
+#else
+        return false;
+#endif
+    }
+
     UdpReceiveState(std::span<std::uint8_t* const> bufs, std::size_t capacity) noexcept
         : count(capacity ? std::min(bufs.size(), MaxBatch) : 0) {
         for (std::size_t i = 0; i < count; ++i) {
@@ -2151,6 +2262,13 @@ struct detail::UdpReceiveState {
         const auto limit = std::min(count, meta.size());
         if (!limit) return 0;
 #if defined(__linux__) && defined(MSG_WAITFORONE)
+#if defined(UDP_GRO) && defined(SOL_UDP)
+        if (gro) {
+            if (fd != gro->fd) return 0;
+            meta = meta.first(limit);
+            if (buffered()) return gro->drain(msgs, meta);
+        }
+#endif
         int rc;
         do {
             rc = ::recvmmsg(fd, msgs, static_cast<unsigned int>(limit), MSG_DONTWAIT, nullptr);
@@ -2159,11 +2277,19 @@ struct detail::UdpReceiveState {
             would_block = errno == EAGAIN || errno == EWOULDBLOCK;
             return 0;
         }
+#if defined(UDP_GRO) && defined(SOL_UDP)
+        if (gro) {
+            gro->next = 0;
+            gro->end = static_cast<std::size_t>(rc);
+            return gro->drain(msgs, meta);
+        }
+#endif
         for (std::size_t i = 0; i < static_cast<std::size_t>(rc); ++i) {
             auto& header = msgs[i].msg_hdr;
             sockaddr_to_udp_endpoint(addrs[i], meta[i].peer);
             meta[i].truncated = (header.msg_flags & MSG_TRUNC) != 0;
             meta[i].size = meta[i].truncated ? 0 : msgs[i].msg_len;
+            meta[i].data = meta[i].truncated ? nullptr : static_cast<std::uint8_t*>(iovs[i].iov_base);
             // The kernel writes the actual source address length. Restore
             // full capacity even when the previous datagram was IPv4.
             header.msg_namelen = sizeof(sockaddr_storage);
@@ -2191,6 +2317,7 @@ struct detail::UdpReceiveState {
             sockaddr_to_udp_endpoint(addr, packet.peer);
             packet.truncated = (msg.msg_flags & MSG_TRUNC) != 0;
             packet.size = packet.truncated ? 0 : static_cast<std::size_t>(size);
+            packet.data = packet.truncated ? nullptr : static_cast<std::uint8_t*>(iovs[received].iov_base);
         }
         return received;
 #endif
@@ -2200,7 +2327,22 @@ struct detail::UdpReceiveState {
 UdpReceiveBatch::UdpReceiveBatch(std::span<std::uint8_t* const> bufs, std::size_t buf_cap)
     : state_(std::make_unique<detail::UdpReceiveState>(bufs, buf_cap)) {}
 
-UdpReceiveBatch::~UdpReceiveBatch() = default;
+UdpReceiveBatch::~UdpReceiveBatch() {
+#if defined(__linux__) && defined(MSG_WAITFORONE) && defined(UDP_GRO) && defined(SOL_UDP)
+    if (state_->gro) {
+        const int off = 0;
+        (void)::setsockopt(state_->gro->fd, SOL_UDP, UDP_GRO, &off, sizeof(off));
+    }
+#endif
+}
+
+bool UdpReceiveBatch::enable_coalescing(int fd) noexcept {
+    return state_->enable_coalescing(fd);
+}
+
+bool UdpReceiveBatch::buffered() const noexcept {
+    return state_->buffered();
+}
 
 std::size_t UdpReceiveBatch::receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept {
     return state_->receive(fd, meta, would_block);

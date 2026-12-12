@@ -367,6 +367,7 @@ struct UdpPacketMeta {
     UdpEndpoint peer{};
     bool truncated = false; // A truncated packet always reports size zero.
     std::size_t size = 0;
+    std::uint8_t* data = nullptr; // Mutable until the next receive, null on truncation.
 };
 
 namespace detail { struct UdpReceiveState; }
@@ -377,6 +378,13 @@ class UdpReceiveBatch {
 public:
     UdpReceiveBatch(std::span<std::uint8_t* const> bufs, std::size_t buf_cap);
     ~UdpReceiveBatch();
+
+    // Optional Linux UDP_GRO for a dedicated socket. On success the socket
+    // must stay open and exclusive to this reader until its destruction.
+    // Read from UdpPacketMeta::data, which may point into a coalesced buffer.
+    // Drain buffered datagrams before waiting for more network activity.
+    [[nodiscard]] bool enable_coalescing(int fd) noexcept;
+    [[nodiscard]] bool buffered() const noexcept;
     [[nodiscard]] std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept;
 
 private:

@@ -247,10 +247,10 @@ void test_quic_tls_crypto_and_udp_primitives() {
         require(sys::udp_sendto_nonblocking(cli_fd, large, *dst, wb) == 65 &&
                 sys::udp_sendto_nonblocking(cli_fd, msg2, *dst, wb) == static_cast<std::ptrdiff_t>(msg2.size()),
                 "Send an oversized datagram before a valid one");
-        check(receive_one() && !wb && meta[0].truncated && meta[0].size == 0,
+        check(receive_one() && !wb && meta[0].truncated && !meta[0].data && meta[0].size == 0,
               "A truncated UDP datagram never exposes a parseable prefix");
         check(receive_one() && !wb && !meta[0].truncated && meta[0].size == msg2.size() &&
-              meta[0].peer.is_loopback && meta[0].peer.port == port_from &&
+              meta[0].data == batch_bufs[0].data() && meta[0].peer.is_loopback && meta[0].peer.port == port_from &&
               std::ranges::equal(std::span(batch_bufs[0]).first(meta[0].size), msg2),
               "Reusing the slot restores the address, length and flags");
         check(receiver.receive(srv_fd, meta, wb) == 0 && wb, "An empty prepared batch reports would-block");
@@ -2416,6 +2416,85 @@ void test_http3_qpack_and_connection() {
     std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY, Wave4 Churn/Replay/RcuPin)\n";
 }
 
+void test_udp_receive_batch() {
+    const sys::FileFd server(sys::create_nonblocking_udp_listener("127.0.0.1", 0, false));
+    const auto dst = sys::udp_endpoint_from_ip("127.0.0.1", sys::socket_local_port(server.native())).value();
+    constexpr std::size_t cap = 64;
+    std::array<std::array<std::uint8_t, cap>, 3> buffers;
+    std::array<std::uint8_t*, 3> ptrs;
+    for (std::size_t i = 0; i < buffers.size(); ++i) ptrs[i] = buffers[i].data();
+    sys::UdpReceiveBatch receiver(ptrs, cap);
+    check(!receiver.enable_coalescing(-1), "invalid socket cannot enable UDP coalescing");
+    // Unsupported kernels use the same fixed-size receive path as ordinary clients.
+    const bool enabled = receiver.enable_coalescing(server.native());
+    check(!enabled || receiver.enable_coalescing(server.native()), "coalescing setup is idempotent");
+
+    std::array<sys::UdpPacketMeta, 3> packets;
+    std::array<std::uint8_t, sys::UdpSendBatch::Capacity * 96> arena;
+    sys::UdpSendBatch sender(arena);
+    constexpr std::array<std::size_t, 18> lengths{
+        64, 64, 64, 64, 64, 64, 64, 11, 65, 65, 17, 0, 41, 41, 41, 5, 0, 1
+    };
+    for (unsigned trial = 0; trial < 3; ++trial) {
+        // Queue both source ports before the first receive. A batch may
+        // contain an unfinished group followed by a different peer.
+        const std::array<sys::FileFd, 2> clients{
+            sys::FileFd(sys::create_nonblocking_udp_client(false)),
+            sys::FileFd(sys::create_nonblocking_udp_client(false))
+        };
+        const auto value = [trial](std::size_t peer, std::size_t packet, std::size_t offset) {
+            return static_cast<std::uint8_t>(trial * 71 + peer * 89 + packet * 17 + offset);
+        };
+        std::array<std::uint16_t, 2> ports;
+        for (std::size_t peer = 0; peer < clients.size(); ++peer) {
+            for (std::size_t i = 0; i < lengths.size(); ++i) {
+                const auto slot = sender.acquire();
+                require(slot.size() >= lengths[i], "UDP test transmit slot available");
+                for (std::size_t j = 0; j < lengths[i]; ++j) slot[j] = value(peer, i, j);
+                require(sender.commit(lengths[i], dst), "UDP test datagram committed");
+            }
+            require(sender.send(clients[peer].native()) == lengths.size(), "mixed UDP runs submitted");
+            ports[peer] = sys::socket_local_port(clients[peer].native());
+        }
+        require(ports[0] && ports[1] && ports[0] != ports[1], "independent UDP sources");
+        std::array<std::size_t, 2> received{};
+        bool blocked = false;
+        const auto complete = [&] { return received[0] == lengths.size() && received[1] == lengths.size(); };
+        for (unsigned turn = 0; !complete() && turn < 96; ++turn) {
+            const auto limit = 1 + (turn % packets.size());
+            const auto n = receiver.receive(server.native(), std::span(packets).first(limit), blocked);
+            if (!n) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            require(!blocked && n <= limit, "UDP output limit respected");
+            for (const auto& datagram : std::span(packets).first(n)) {
+                const auto peer = datagram.peer.port == ports[0] ? 0u : 1u;
+                require(datagram.peer.is_loopback && datagram.peer.port == ports[peer] && received[peer] < lengths.size(),
+                        "UDP source preserved across turns");
+                const auto index = received[peer]++;
+                const auto size = lengths[index];
+                if (size > cap) {
+                    check(datagram.truncated && !datagram.data && !datagram.size, "oversized segment never exposes a prefix");
+                } else {
+                    require(!datagram.truncated && datagram.size == size && (!size || datagram.data),
+                            "original segment length including empty data and short final segments");
+                    for (std::size_t j = 0; j < size; ++j) {
+                        require(datagram.data[j] == value(peer, index, j), "UDP packet bytes preserved across turns");
+                        datagram.data[j] = 0; // QUIC packet protection also changes its own view in place.
+                    }
+                }
+            }
+            const bool buffered = receiver.buffered();
+            check(!receiver.receive(server.native(), {}, blocked) && buffered == receiver.buffered(),
+                  "empty output span cannot consume a pending datagram");
+        }
+        check(complete() && !receiver.buffered() &&
+              receiver.receive(server.native(), packets, blocked) == 0 && blocked,
+              "UDP batch drained in order without duplicates");
+    }
+}
+
 void test_udp_send_batch() {
     constexpr auto count = sys::UdpSendBatch::Capacity;
     std::array<std::uint8_t, count * 8> storage{};
@@ -3162,6 +3241,7 @@ const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::t
 const fsus::test::Registrar reg_h3_download{"http3", "recovered_response", fsus::test::Tier::Fast, test_http3_recovered_response};
 const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
+const fsus::test::Registrar reg_udp_recv{"http3", "udp_receive_batch", fsus::test::Tier::Fast, test_udp_receive_batch};
 const fsus::test::Registrar reg_udp_send{"http3", "udp_send_batch", fsus::test::Tier::Fast, test_udp_send_batch};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 const fsus::test::Registrar reg_p47_net{"http3", "phase47_huffman_hpack_qpack_and_tls_cert", fsus::test::Tier::Fast, test_phase47_huffman_hpack_qpack_and_tls_cert};
