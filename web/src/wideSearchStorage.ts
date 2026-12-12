@@ -171,7 +171,7 @@ export async function withWideSearchStorage<T>(signal: AbortSignal,
               requestPackedWindow(metadata, owner.owner, window, first, guard, complete)
             })
             signal.throwIfAborted()
-            // Hydration only materializes the requested ordinal, after validating the whole packed record.
+            // Slice a single miss after validating the packed record. Multiple misses share one bounded buffer.
             const single = parts.length === 1 ? parts[0] : undefined
             const offset = single ? single.offset - first.offset : 0
             const length = single ? single.length : window.length
