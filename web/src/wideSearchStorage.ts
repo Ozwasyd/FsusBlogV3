@@ -171,11 +171,17 @@ export async function withWideSearchStorage<T>(signal: AbortSignal,
               requestPackedWindow(metadata, owner.owner, window, first, guard, complete)
             })
             signal.throwIfAborted()
-            // Slice a single miss after validating the packed record. Multiple misses share one bounded buffer.
-            const single = parts.length === 1 ? parts[0] : undefined
-            const offset = single ? single.offset - first.offset : 0
-            const length = single ? single.length : window.length
-            const source = single ? body.slice(offset, offset + length) : body
+            // The record is validated above. Materialize just the span of the
+            // requested pages, which can be sparse and in any order.
+            let offset = window.length
+            let end = 0
+            for (const part of parts) {
+              const at = part.offset - first.offset
+              offset = Math.min(offset, at)
+              end = Math.max(end, at + part.length)
+            }
+            const length = end - offset
+            const source = length === window.length ? body : body.slice(offset, end)
             if (source.size !== length) throw new ProtocolError('Invalid wide search packed window byte count')
             const buffer = await source.arrayBuffer()
             signal.throwIfAborted()

@@ -176,11 +176,14 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
         return tx
       }
       let singleton: { bytes: number[]; backingBytes: number; offset: number; modes: IDBTransactionMode[] }
+      let sparse: { head: number; offset: number; size: number }[]
       let wrongOwner: Awaited<ReturnType<typeof rejection>>
       let wrongBlob: Awaited<ReturnType<typeof rejection>>
       try {
         const [body] = await storage.readWindow(packed, first, [parts[1]], signal)
         singleton = { bytes: Array.from(body), backingBytes: body.buffer.byteLength, offset: body.byteOffset, modes: [...modes] }
+        const selected = await storage.readWindow(packed, first, [parts[4], parts[2]], signal)
+        sparse = selected.map(part => ({ head: part[0], offset: part.byteOffset, size: part.buffer.byteLength }))
         wrongOwner = await rejection(storage.readWindow({ owner: wrongId, layout: 'packed' }, first, [parts[1]], signal))
         const row = await inspect('readonly', metadata => {
           const request = metadata.get(packedWindowKey)
@@ -234,7 +237,7 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
       return {
         minimumPageBytes, legacyState, legacy, legacyOrder, canceled, incomplete, loadingSelection, loadingRead,
         packed, packedSelection, packedOrder, canceledPacked, exactPackedAbort, ownerAfterPackedCancel,
-        legacyCoexists: Array.from(legacyCoexists), singleton, materialized,
+        legacyCoexists: Array.from(legacyCoexists), singleton, sparse, materialized,
         wrongOwner, wrongBlob, staleRead, staleSeal, staleAppend, replacement, replacementSelection, replacementBody: Array.from(replacementBody),
         afterDiscard, legacyAfter, raw, wrongLegacy, wrongLegacyLength, missing,
       }
@@ -257,7 +260,11 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
   expect(result.exactPackedAbort).toBe(true)
   expect(result.ownerAfterPackedCancel).toEqual(result.packed)
   expect(result.singleton).toEqual({ bytes: bytes(34), backingBytes: result.minimumPageBytes, offset: 0, modes: ['readonly'] })
-  expect(result.materialized).toEqual([result.minimumPageBytes])
+  expect(result.sparse).toEqual([
+    { head: 37, offset: 2 * result.minimumPageBytes, size: 3 * result.minimumPageBytes },
+    { head: 35, offset: 0, size: 3 * result.minimumPageBytes },
+  ])
+  expect(result.materialized).toEqual([result.minimumPageBytes, 3 * result.minimumPageBytes])
   expect(result.wrongOwner).toEqual(ownerChanged)
   expect(result.wrongBlob).toEqual(error('Invalid wide search packed window byte count'))
   expect(result.staleRead).toEqual(ownerChanged)
