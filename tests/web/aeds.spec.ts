@@ -162,6 +162,22 @@ test('AEDS cancels a complete bad checksum before reading EOF', async () => {
   }
 })
 
+test('AEDS growth handles partial final windows and keeps checking EOF', async () => {
+  const data = new Uint8Array(262145)
+  for (let i = 0; i < data.length; i++) data[i] = (i * 17 + (i >>> 6)) & 255
+  for (const length of [65535, 65536, 65537, 262143, 262144, 262145]) {
+    const payload = data.subarray(0, length)
+    const bytes = encodeFrame(FrameType.ArticleDetail, payload)
+    const parts = [bytes.subarray(0, 17)]
+    for (let at = 17; at < bytes.length; at += 16384) parts.push(bytes.subarray(at, at + 16384))
+    const result = await readFrame(streamOf(...parts))
+    assert.deepEqual(result.payload, payload)
+    assert.equal(result.payload.byteLength, payload.byteLength)
+    await assert.rejects(readFrame(streamOf(...parts.slice(0, -1))), ProtocolError)
+    await expectEarlyRejection(...parts, new Uint8Array(1))
+  }
+})
+
 test('AEDS reader accepts exactly 4 MiB and checks every partial checksum window', async () => {
   const data = new Uint8Array(WireLimits.MaxPayloadBytes)
   for (let i = 0; i < data.length; i++) data[i] = (i * 37 + (i >>> 8)) & 255
