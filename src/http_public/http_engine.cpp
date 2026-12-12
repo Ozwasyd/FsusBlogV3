@@ -3123,8 +3123,23 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     ptr.reset();
                     return;
                 }
-                ptr->reset_for_reuse();
-                if (ptr->headers.capacity() > 64) std::vector<HeaderPair>{}.swap(ptr->headers);
+                ptr->reset_non_headers_for_reuse();
+                // Only one pooled request retains field storage. Both HTTP
+                // parsers rebuild the index and trim the unused slots before
+                // dispatch. Wipe live bytes even in fields we are dropping.
+                auto& fields = ptr->headers;
+                const auto keep = req_free_pool.empty() && fields.capacity() <= 64
+                    ? std::min<std::size_t>(fields.size(), 16) : 0;
+                for (auto& [name, value] : fields) {
+                    sec::secure_zero(name.data(), name.size());
+                    sec::secure_zero(value.data(), value.size());
+                    if (name.capacity() > 64) std::string{}.swap(name);
+                    else name.clear();
+                    if (value.capacity() > 128) std::string{}.swap(value);
+                    else value.clear();
+                }
+                if (fields.capacity() > 64) std::vector<HeaderPair>{}.swap(fields);
+                else fields.resize(keep);
                 req_free_pool.push_back(std::move(ptr));
             };
 
