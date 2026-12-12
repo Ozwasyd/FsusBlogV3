@@ -3229,6 +3229,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return 1;
             };
 
+            // Call only after consuming all HTTP input. A partial TLS record
+            // starts the same fixed deadline as a partial request. Neither
+            // record fragments nor a transition to HTTP parsing renew it.
+            auto track_tls_prefix = [&](ConnState& cs, std::int64_t now_ns) noexcept {
+                if (!cs.tls || !cs.tls->is_complete() || cs.pending_request || cs.in_flight_async ||
+                    cs.has_active_resp || cs.is_websocket || cs.protocol == ConnProtocol::Http2) return;
+                if (cs.tls->has_partial_input()) conns.set_header_timer(cs, now_ns);
+                else if (cs.header_start_ns) conns.set_header_timer(cs, 0);
+            };
+
             auto send_tls_burst = [&](ConnState& cs, std::span<const std::span<const std::uint8_t>> parts,
                                       std::int64_t now_ns, bool more = false) -> int {
                 const auto size = cs.tls->encrypt_app_data_burst(parts, {tls_scratch.get(), TcpTls::kBurstWireBytes});
@@ -3268,9 +3278,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (fl == 0) set_interest(cs, cs.want_read, true);
                 }
                 if (!was_complete && cs.tls->is_complete()) {
-                    if (cs.in_buf.size() == cs.in_consumed) conns.set_header_timer(cs, 0);
                     if (cs.tls->negotiated_alpn() == "http/1.1" && cs.protocol == ConnProtocol::Probing) {
                         cs.protocol = ConnProtocol::Http1;
+                    }
+                    if (cs.in_buf.size() == cs.in_consumed) {
+                        conns.set_header_timer(cs, 0);
+                        if (cs.protocol == ConnProtocol::Http1 || cs.tls->negotiated_alpn().empty())
+                            track_tls_prefix(cs, now_ns);
                     }
                 }
                 return 1;
@@ -4359,8 +4373,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         break;
                     }
                 }
+                const bool drained = input.empty();
                 retain_http_input(cs, input, !borrowed.empty());
-                return flush_batch(cs, batch, now_ns);
+                if (!flush_batch(cs, batch, now_ns)) return false;
+                if (drained) track_tls_prefix(cs, now_ns);
+                return true;
             };
 
             auto adopt_client = [&](sys::AcceptedClient&& ac, std::int64_t now_ns) {
@@ -4450,6 +4467,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (!process_http_requests(*cs, now_ns)) {
                                 close_conn(cs->fd);
                             }
+                        } else {
+                            track_tls_prefix(*cs, now_ns);
                         }
                     });
                 }
@@ -5003,6 +5022,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const auto detected = http2::probe_preface(as_bytes(cs.in_buf));
                         if (detected == http2::PrefaceState::Incomplete) {
                             if (!cs.in_buf.empty()) conns.set_header_timer(cs, now_ns);
+                            else if (cs.tls && cs.tls->negotiated_alpn().empty()) track_tls_prefix(cs, now_ns);
                             continue;
                         }
                         if (detected == http2::PrefaceState::Match) {

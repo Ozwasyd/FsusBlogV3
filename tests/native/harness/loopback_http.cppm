@@ -126,6 +126,25 @@ public:
         socket_.write_all(tx_);
     }
 
+    // Write an optional complete request and the start of the next TLS
+    // record together. The caller can finish the record after reading a reply.
+    auto begin_record(std::span<const std::uint8_t> bytes, std::size_t prefix,
+                      std::span<const std::uint8_t> preceding = {}) {
+        std::vector<std::uint8_t> wire;
+        if (!preceding.empty()) client_.encrypt_app_data(preceding, wire);
+        const auto cut = wire.size() + prefix;
+        client_.encrypt_app_data(bytes, wire);
+        require(prefix && cut < wire.size(), "Split inside the encrypted record");
+        socket_.write_all(std::span(wire).first(cut));
+        return [this, wire = std::move(wire), cut] { socket_.write_all(std::span(wire).subspan(cut)); };
+    }
+
+    void send_close_notify() {
+        tx_.clear();
+        client_.append_close_notify(tx_);
+        socket_.write_all(tx_);
+    }
+
     void receive() {
         require(receive_some(), "TLS client expected more wire bytes");
     }

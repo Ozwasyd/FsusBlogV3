@@ -320,6 +320,10 @@ public:
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);
 
     [[nodiscard]] bool is_complete() const noexcept { return state_ == State::Complete; }
+    // Pending wire bytes or an authenticated fragment of a handshake message.
+    [[nodiscard]] bool has_partial_input() const noexcept {
+        return !peer_closed_ && (!wire_rx_buf_.empty() || hs_rx_head_ < hs_rx_buf_.size());
+    }
     [[nodiscard]] bool is_failed() const noexcept { return state_ == State::Failed; }
     [[nodiscard]] bool peer_closed() const noexcept { return peer_closed_; }
     [[nodiscard]] bool resumed_psk() const noexcept { return resumed_psk_; }
