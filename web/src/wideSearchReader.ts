@@ -1,5 +1,8 @@
 import { ProtocolError } from '../contracts/aeds.ts'
-import { pageFrequencyBytes, summarizeAdmittedPage, type PageFrequencies } from '../contracts/local-search.ts'
+import {
+  allocateSinglePrefixWeights, pageFrequencyBytes, summarizeAdmittedPage, type PageFrequencies,
+} from '../contracts/local-search.ts'
+import type { SearchQueryPlan } from '../contracts/search-query-plan.ts'
 import type { WideSearchStorage, WideSearchStorageOwner } from './wideSearchStorage.ts'
 import { verifyWideSearchPageBytes, type WideSearchPage } from './wideSearchWire.ts'
 
@@ -57,6 +60,32 @@ export function createWideSearchReader(
   signal: AbortSignal,
   check: (signal: AbortSignal) => void,
 ) {
+  // The reader belongs to one query. Page-sized allocations let any new
+  // verified backing reclaim space without evicting other pages or summaries.
+  const weights: (Float64Array<ArrayBuffer> | undefined)[] = []
+  let scratchBytes = 0
+  function reserveWeights(plan: SearchQueryPlan, page: WideSearchPage) {
+    if (weights[page.number - 1]) throw new ProtocolError('Duplicate wide search weight page')
+    const available = maxVerifiedPageCacheBytes - cache.bytes - scratchBytes
+    const view = allocateSinglePrefixWeights(plan, page.documentCount, available)
+    if (view) {
+      weights[page.number - 1] = view
+      scratchBytes += view.byteLength
+    }
+    return view
+  }
+
+  function weightsFor(page: WideSearchPage) {
+    return weights[page.number - 1]
+  }
+
+  function makeRoom(size: number) {
+    const available = maxVerifiedPageCacheBytes - cache.bytes - size
+    while (weights.length && scratchBytes > available) {
+      scratchBytes -= weights.pop()?.byteLength ?? 0
+    }
+  }
+
   // Admission and storage reads both reach this point after checking every supplied page.
   function rememberVerifiedWindow(
     window: CorpusWindow, parts: readonly WideSearchPage[], loaded: readonly Uint8Array<ArrayBuffer>[],
@@ -70,6 +99,7 @@ export function createWideSearchReader(
         !index?.pages.size && backing.byteLength === window.length && cache.bytes + backing.byteLength <= rawLimit &&
         loaded.every(bytes => bytes.buffer === backing)) {
       // Retain a shared backing only after every page in it has been verified.
+      makeRoom(backing.byteLength)
       for (let i = 0; i < parts.length; i++) cache.pages.set(parts[i].number, loaded[i])
       cache.bytes += backing.byteLength
       return
@@ -79,12 +109,19 @@ export function createWideSearchReader(
       if (index?.pages.has(number)) continue
       const bytes = loaded[i]
       if (cache.bytes + bytes.byteLength <= rawLimit) {
+        makeRoom(bytes.byteLength)
         // A single page must not pin a larger backing buffer.
         const page = bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice()
         cache.pages.set(number, page)
         cache.bytes += page.buffer.byteLength
       } else if (index) {
-        const page = summarizeAdmittedPage(bytes, maxVerifiedPageCacheBytes - cache.bytes)
+        const remaining = maxVerifiedPageCacheBytes - cache.bytes
+        if (scratchBytes) {
+          const size = pageFrequencyBytes(bytes)
+          if (size > remaining) continue
+          makeRoom(size)
+        }
+        const page = summarizeAdmittedPage(bytes, remaining)
         if (!page) continue
         index.pages.set(number, page)
         cache.bytes += page.hashes.buffer.byteLength
@@ -120,5 +157,5 @@ export function createWideSearchReader(
       rememberVerifiedWindow(window, missing, loaded)
     }
   }
-  return { scan, rememberVerifiedWindow }
+  return { scan, rememberVerifiedWindow, reserveWeights, weightsFor }
 }

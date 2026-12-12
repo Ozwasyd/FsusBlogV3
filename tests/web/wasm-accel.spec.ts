@@ -592,16 +592,32 @@ test('A partial page-frequency cache charges each backing once and leaves a comp
   cache.bytes = maxVerifiedPageCacheBytes - 2 * cost + 1 // Earlier windows leave space for just one summary.
   const signal = new AbortController().signal
   let damaged = false
-  const { scan } = createWideSearchReader({
+  const { scan, reserveWeights, weightsFor } = createWideSearchReader({
     async readWindow(_owner, _window, parts) {
       const copy = new Uint8Array(bytes)
       if (damaged) copy[8] ^= 1
       return parts.map(({ offset, length }) => copy.subarray(offset, offset + length))
     },
   }, { layout: 'packed', owner: 'bounded' }, [window], cache, signal, signal => signal.throwIfAborted())
+  const plan = planLocalSearchQuery('wi')
+  const [first, last] = window.parts
+  assert.equal(reserveWeights(planLocalSearchQuery('wide'), first), undefined)
+  assert.equal(reserveWeights(planLocalSearchQuery('wi ab'), first), undefined)
   const seen: number[] = []
-  await scan((_, part) => seen.push(part.number))
+  await scan((bytes, part) => {
+    seen.push(part.number)
+    const view = reserveWeights(plan, part)
+    if (part === first) {
+      assert.equal(view?.byteLength, 8)
+      assert.throws(() => reserveWeights(plan, first), /Duplicate wide search weight page/)
+    } else assert.equal(view, undefined)
+    accumulateGlobalCorpusStats(bytes, plan, createGlobalCorpusStats(), view)
+    if (part === first) assert.equal(weightsFor(part)?.[0], 4.5 * 0.5)
+  })
   assert.deepEqual(seen, [1, 2])
+  // Five bytes of verified frequencies take priority over eight bytes of scratch.
+  assert.equal(weightsFor(first), undefined)
+  assert.equal(weightsFor(last), undefined)
   assert.equal(cache.pages.size, 0)
   assert.deepEqual([...cache.frequencies!.pages.keys()], [1])
   assert.equal(cache.bytes, maxVerifiedPageCacheBytes - cost + 1)
@@ -695,7 +711,7 @@ test('Global short prefixes count shared metadata and preserve mixed-script rank
 })
 
 test('cold wide search seals only pinned pages and reuses admission after query cancellation', async ({ page }) => {
-  const titles = ['Alpha', 'Alpine', 'Beta', 'Delta', 'Gamma']
+  const titles = ['Alpha Delta', 'Alpine', 'Beta', 'Delta', 'Gamma']
   const payload = new Uint8Array(L.SearchWideManifestHeaderSize + titles.length * L.SearchWideManifestPageRecordSize)
   const view = new DataView(payload.buffer)
   view.setInt32(0, L.SearchWideManifestVersion, true)
@@ -704,13 +720,13 @@ test('cold wide search seals only pinned pages and reuses admission after query 
   view.setInt32(16, titles.length, true)
   let offset = 0
   const pages = titles.map((title, i) => {
-    // The four large pages leave room for the last page's frequencies but not its contents.
+    // The cacheable prefix leaves 32 bytes. Five Float64 weights would cost 40 bytes.
     const bytes = buildSyntheticFspkPage([
       { id: i + 1, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 },
     ], i === 4 ? [{
       hash: hashTerm32('gamma'), idf: 1,
       postings: [{ docId: i + 1, titleBucket: 1, metaBucket: 0, bodyBucket: 0, positions: [] }],
-    }] : [], { minimumBytes: i === 4 ? 1024 * 1024 : 8 * 1024 * 1024 - 64 })
+    }] : [], { minimumBytes: i === 4 ? 1024 * 1024 : 8 * 1024 * 1024 - 8 })
     const sha = crypto.createHash('sha256').update(bytes).digest()
     const at = L.SearchWideManifestHeaderSize + i * L.SearchWideManifestPageRecordSize
     view.setInt32(at, i + 1, true)
@@ -799,9 +815,19 @@ test('cold wide search seals only pinned pages and reuses admission after query 
       const hit = await wide.search('gamma', 1, 10, live)
       if (!hit) throw new Error('Missing cached-frequency hit')
       const materialized = readBytes > beforeHit
+      // Only the first three pages fit weight scratch. Score the first and
+      // fourth pages together, once with saved weights and once recomputed.
+      const beforeDelta = readBytes
+      const delta = await wide.search('de', 1, 10, live)
+      if (!delta) throw new Error('Missing fourth-page prefix hit')
+      const deltaBytes = readBytes - beforeDelta
+      const deltaIds = decode(delta.frame).items.map(item => item.id)
+      const both = await wide.search('al de', 1, 10, live)
+      if (!both) throw new Error('Missing multi-prefix results')
+      const bothIds = decode(both.frame).items.map(item => item.id)
       corrupt = true
       const damaged = await wide.search('ga', 1, 10, live).then(() => '', error => error.message)
-      return { stale, staleSeals, canceled, cancelSeals, seals, beforeHit, materialized, damaged,
+      return { stale, staleSeals, canceled, cancelSeals, seals, beforeHit, materialized, damaged, deltaBytes, deltaIds, bothIds,
         empty: decode(miss.frame).total, hit: decode(hit.frame).items.map(item => item.id),
         warm: decode(warm.frame).items.map(item => item.id), cold: decode(cold.frame).items.map(item => item.id) }
     } finally {
@@ -812,6 +838,7 @@ test('cold wide search seals only pinned pages and reuses admission after query 
   assert.deepEqual(outcome, {
     stale: 'Invalid wide search response pins', staleSeals: 0, canceled: true, cancelSeals: 1,
     seals: 2, beforeHit: 0, materialized: true, damaged: 'Invalid wide search page digest',
+    deltaBytes: pages[4].body.length, deltaIds: [4, 1], bothIds: [1],
     empty: 0, hit: [5], warm: [5], cold: [2, 1],
   })
   assert.equal(downloads, 3 * pages.length)

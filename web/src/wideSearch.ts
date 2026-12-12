@@ -1,6 +1,6 @@
 import { ApiError, ProtocolError } from '../contracts/aeds.ts'
 import {
-  accumulateGlobalCorpusStats, accumulatePageFrequencies, allocateSinglePrefixWeights, createGlobalCorpusStats,
+  accumulateGlobalCorpusStats, accumulatePageFrequencies, createGlobalCorpusStats,
   decodeCorpusDocuments, encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, scoreAdmittedCorpusPageGlobal,
   selectGlobalTieredHits, validateCorpusPage, type GlobalCorpusStats, type PageFrequencies, type PublicSearchSort,
 } from '../contracts/local-search.ts'
@@ -69,28 +69,14 @@ async function rankPages(
   plan: SearchQueryPlan,
   sort: PublicSearchSort,
   manifest: WideSearchManifest,
-  scan: ScanPages,
+  reader: ReturnType<typeof createWideSearchReader>,
   admission?: AdmissionStats,
   frequencies?: ReadonlyMap<number, PageFrequencies>,
 ) {
-  // Reserve scratch from the bytes left after retaining the entire pinned corpus.
-  const prefixWeights = allocateSinglePrefixWeights(plan, manifest.documentCount,
-    maxVerifiedPageCacheBytes - manifest.byteCount)
-  let pageIndex = 0
-  let rowOffset = 0
-  function weightsFor(page: WideSearchPage) {
-    if (!prefixWeights) return undefined
-    if (manifest.pages[pageIndex] !== page) throw new ProtocolError('Invalid wide search ranking page order')
-    pageIndex++
-    const start = rowOffset
-    rowOffset += page.documentCount
-    return prefixWeights.subarray(start, rowOffset)
-  }
-
+  const { scan, reserveWeights, weightsFor } = reader
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
   const stats = admission?.stats ?? createGlobalCorpusStats()
-  // Only filter when the corpus exceeds the verified cache. Smaller corpora can reuse
-  // both cached pages and the single-prefix scratch in the original manifest order.
+  // Only filter when the corpus exceeds the verified cache.
   const candidates = admission?.candidates ??
     (manifest.byteCount > maxVerifiedPageCacheBytes ? new Set<number>() : undefined)
   if (!admission) {
@@ -105,15 +91,13 @@ async function rankPages(
       }
     }
     await scan((bytes, page) => {
-      const hasRows = accumulateGlobalCorpusStats(bytes, plan, stats, weightsFor(page))
+      const hasRows = accumulateGlobalCorpusStats(bytes, plan, stats, reserveWeights(plan, page))
       if (hasRows) candidates?.add(page.number)
     }, pending?.size === manifest.pages.length ? undefined : pending)
   }
   finalizeGlobalCorpusStats(stats)
 
   // Pass 2: concept-aware scoring using global statistics
-  pageIndex = 0
-  rowOffset = 0
   const hits: { position: number; id: number; publishedAt: number; score: number; tier: 0 | 1 }[] = []
   await scan((bytes, page) => {
     for (const hit of scoreAdmittedCorpusPageGlobal(bytes, plan, stats, weightsFor(page))) {
@@ -252,7 +236,7 @@ export function createWideSearch() {
       // Keep the byte count with the map so cancellation cannot leave stale accounting.
       const cache = reuseVerified ? retainedVerified!.cache : createVerifiedPageCache(manifest.byteCount)
       if (!reuseVerified) retainedVerified = undefined
-      const { scan, rememberVerifiedWindow } = createWideSearchReader(storage, owner, windows, cache, scoring, check)
+      const reader = createWideSearchReader(storage, owner, windows, cache, scoring, check)
       try {
         let admission: AdmissionStats | undefined
         let statsFailure: { cause: unknown } | undefined
@@ -289,7 +273,10 @@ export function createWideSearch() {
                   check(attempt)
                   try {
                     admission ??= { stats: createGlobalCorpusStats(), candidates: new Set<number>() }
-                    if (accumulateGlobalCorpusStats(bytes, plan, admission.stats)) admission.candidates.add(part.number)
+                    const weights = reader.reserveWeights(plan, part)
+                    if (accumulateGlobalCorpusStats(bytes, plan, admission.stats, weights)) {
+                      admission.candidates.add(part.number)
+                    }
                   } catch (cause) {
                     // Keep query errors private until the generation check and seal succeed.
                     admission = undefined
@@ -300,7 +287,7 @@ export function createWideSearch() {
               }
               check(attempt)
               await storage.append(owner, window, bodies)
-              rememberVerifiedWindow(window, window.parts, bodies)
+              reader.rememberVerifiedWindow(window, window.parts, bodies)
             }
           } finally {
             fetchCtrl.abort()
@@ -319,10 +306,10 @@ export function createWideSearch() {
           ? cached
           : {
               corpus, normalizedQuery: plan.normalizedText, sort,
-              positions: await rankPages(plan, sort, manifest, scan, admission, cache.frequencies?.pages),
+              positions: await rankPages(plan, sort, manifest, reader, admission, cache.frequencies?.pages),
             }
         ranking = current
-        const frame = await readResults(current.positions, page, size, scan)
+        const frame = await readResults(current.positions, page, size, reader.scan)
         check(scoring)
         if (sealed && (cache.pages.size || cache.frequencies?.pages.size)) retainedVerified = { corpus, cache }
         const { generation, digest, pageCount } = manifest
