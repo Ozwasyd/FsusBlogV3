@@ -198,12 +198,11 @@ private:
         std::optional<std::size_t> declared_length;
         http::Method method = http::Method::Get;
 
-        // Outbound response state
-        http::Response response;
+        // Only a buffered memory response needs an owner after dispatch.
+        std::optional<http::Response> response;
         std::size_t owned_cost = 0;
         std::size_t body_sent = 0;
         std::unique_ptr<FileStream> file;
-        bool response_complete = false;
         std::size_t slot_idx = 0;
         std::size_t respond_rr_pos = std::numeric_limits<std::size_t>::max();
         bool counted_paced_file = false;
@@ -221,11 +220,10 @@ private:
             if (request.headers.size() > 32) request.headers.resize(16);
             declared_length.reset();
             method = http::Method::Get;
-            response = http::Response{};
+            response.reset();
             owned_cost = 0;
             body_sent = 0;
             file.reset();
-            response_complete = false;
             respond_rr_pos = std::numeric_limits<std::size_t>::max();
             counted_paced_file = false;
         }
@@ -278,7 +276,7 @@ private:
     bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
                          OnStreamResetRef on_reset, FileReaderRef read_file);
     bool emit_413_and_reject(std::uint64_t sid);
-    bool respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta);
+    bool respond_on_stream(RequestStream& st, http::Response&& response, ResponseMeta meta);
     bool append_request_data(RequestStream& st, std::span<const std::uint8_t> part);
     void release_request_stream(std::uint64_t sid);
 };

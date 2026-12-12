@@ -2564,12 +2564,20 @@ void test_http3_qpack_and_connection() {
         scfg.alpn = "h3";
         ServerConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
 
+        std::weak_ptr<std::vector<std::uint8_t>> inline_owner;
         int once_dispatches = 0;
         ServerConnection::Dispatch dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
             req.trace_id = "w4-h3";
             if (req.path == "/once") {
                 ++once_dispatches;
                 return http::Response::text("executed-once", 200);
+            }
+            if (req.path == "/inline") {
+                auto owner = std::make_shared<std::vector<std::uint8_t>>(1536, 0xA7);
+                inline_owner = owner;
+                auto r = http::Response::aeds_shared(owner, std::span(*owner));
+                r.set_header("ETag", "\"inline\"");
+                return r;
             }
             if (req.path == "/pinned-big") {
                 auto guard = rcu.read_guard();
@@ -2659,6 +2667,25 @@ void test_http3_qpack_and_connection() {
               "H3 96 KiB promoted RcuBorrowPin response delivered bit-exact");
         check(!big_snap_alive.load(std::memory_order_acquire),
               "H3 promoted 96 KiB snapshot released cleanly once stream finished");
+
+        // Reuse the buffered response slot. QUIC must own the complete
+        // inline response before any packet is sent to the client.
+        const auto slots = srv.allocated_req_slots();
+        (void)srv.take_streams_completed_delta();
+        const auto s_inline = cli.send_request("GET", "localhost", "/inline").value();
+        require(cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now, dispatch); }, 8) &&
+                srv.take_streams_completed_delta() == 1 && srv.allocated_req_slots() == slots &&
+                !srv.active_stream_count() && !srv.has_responding_streams() &&
+                srv.quic().stream_send_buffered(s_inline) > 1536 && inline_owner.expired(),
+                "Inline completion releases the application owner before transmission");
+        pump(8);
+        const auto* r_inline = cli.response(s_inline);
+        require(r_inline && r_inline->complete && !r_inline->reset && r_inline->status == 200 &&
+                r_inline->body.size() == 1536 &&
+                std::ranges::all_of(r_inline->body, [](auto b) { return b == 0xA7; }) &&
+                std::ranges::any_of(r_inline->headers, [](const auto& h) {
+                    return h.name == "etag" && h.value == "\"inline\"";
+                }) && cli.release_response(s_inline), "The recycled slot delivers the new body and ETag through FIN");
 
         // 3c. 200-stream rapid churn (50 waves x 4 streams: GET, HEAD, 204, RESET_STREAM)
         // Verifies flat pooled stream tables recycle slots without leaking or growing linearly!

@@ -460,7 +460,7 @@ bool ServerConnection::emit_413_and_reject(std::uint64_t sid) {
     return true;
 }
 
-bool ServerConnection::respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta) {
+bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& response, ResponseMeta meta) {
     const std::uint64_t sid = st.id;
     if (response.worker_lane != http::WorkerLane::None || response.is_deferred() || response.status < 200) {
         quic_.reset_stream(sid, h3_error::InternalError);
@@ -686,7 +686,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         response.materialize_lifetime_guard();
         st.owned_cost = owned_cost;
         owned_response_bytes_ += owned_cost;
-        st.response = std::move(response);
+        st.response.emplace(std::move(response));
     }
 
     if (st.respond_rr_pos == kNoReqSlot) {
@@ -1116,7 +1116,7 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
                 file.next_pace_ns = now_ns + std::max<std::int64_t>(delay_ns, 10'000LL);
             }
         } else {
-            const auto mem = response_mem_body(st.response);
+            const auto mem = response_mem_body(*st.response);
             const std::size_t remaining = (st.body_sent < mem.size()) ? (mem.size() - st.body_sent) : 0;
             if (remaining == 0) {
                 ++streams_completed_delta_;
