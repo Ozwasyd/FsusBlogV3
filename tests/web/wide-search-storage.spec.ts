@@ -1,11 +1,7 @@
-import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import { expect, test } from '@playwright/test'
-
-const sourceRoot = resolve(__dirname, '../../web')
-const compiler = createRequire(join(sourceRoot, 'package.json'))('typescript') as typeof import('typescript')
-const origin = 'http://127.0.0.1:53773'
+import { createWideSearchReader, maxVerifiedPageCacheBytes, type CorpusWindow } from '../../web/src/wideSearchReader'
+import { origin, serveSearchModule } from './wide-search-fixture'
 
 type StorageFixture = Pick<typeof import('../../web/src/wideSearchStorage.ts'), 'withWideSearchStorage'> &
   Pick<typeof import('../../web/src/searchStorageDatabase.ts'), 'minimumPageBytes' | 'open' | 'pageStore'>
@@ -13,7 +9,6 @@ type StorageFixture = Pick<typeof import('../../web/src/wideSearchStorage.ts'), 
 test('wide search packs ordered windows and keeps v1 pages usable', async ({ page }) => {
   const pageErrors: string[] = []
   page.on('pageerror', error => pageErrors.push(error.message))
-  // Keep the production module graph and IndexedDB behavior, with no test entry in the app bundle.
   await page.route(`${origin}/**`, async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/') {
@@ -26,14 +21,7 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
         </script>`,
       })
     }
-    if (!/^\/(?:src|contracts)\/[\w.-]+\.ts$/.test(path)) return route.abort()
-    const file = join(sourceRoot, path.slice(1))
-    const source = await readFile(file, 'utf8')
-    const { outputText } = compiler.transpileModule(source, {
-      fileName: file,
-      compilerOptions: { target: compiler.ScriptTarget.ES2022, module: compiler.ModuleKind.ESNext },
-    })
-    return route.fulfill({ contentType: 'text/javascript', body: outputText })
+    return serveSearchModule(route, path)
   })
   await page.goto(origin)
 
@@ -174,11 +162,14 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
         return tx
       }
       let singleton: { bytes: number[]; backingBytes: number; offset: number; modes: IDBTransactionMode[] }
+      let sparse: { head: number; offset: number; size: number }[]
       let wrongOwner: Awaited<ReturnType<typeof rejection>>
       let wrongBlob: Awaited<ReturnType<typeof rejection>>
       try {
         const [body] = await storage.readWindow(packed, first, [parts[1]], signal)
         singleton = { bytes: Array.from(body), backingBytes: body.buffer.byteLength, offset: body.byteOffset, modes: [...modes] }
+        const selected = await storage.readWindow(packed, first, [parts[4], parts[2]], signal)
+        sparse = selected.map(part => ({ head: part[0], offset: part.byteOffset, size: part.buffer.byteLength }))
         wrongOwner = await rejection(storage.readWindow({ owner: wrongId, layout: 'packed' }, first, [parts[1]], signal))
         const row = await inspect('readonly', metadata => {
           const request = metadata.get(packedWindowKey)
@@ -232,7 +223,7 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
       return {
         minimumPageBytes, legacyState, legacy, legacyOrder, canceled, incomplete, loadingSelection, loadingRead,
         packed, packedSelection, packedOrder, canceledPacked, exactPackedAbort, ownerAfterPackedCancel,
-        legacyCoexists: Array.from(legacyCoexists), singleton, materialized,
+        legacyCoexists: Array.from(legacyCoexists), singleton, sparse, materialized,
         wrongOwner, wrongBlob, staleRead, staleSeal, staleAppend, replacement, replacementSelection, replacementBody: Array.from(replacementBody),
         afterDiscard, legacyAfter, raw, wrongLegacy, wrongLegacyLength, missing,
       }
@@ -255,7 +246,11 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
   expect(result.exactPackedAbort).toBe(true)
   expect(result.ownerAfterPackedCancel).toEqual(result.packed)
   expect(result.singleton).toEqual({ bytes: bytes(34), backingBytes: result.minimumPageBytes, offset: 0, modes: ['readonly'] })
-  expect(result.materialized).toEqual([result.minimumPageBytes])
+  expect(result.sparse).toEqual([
+    { head: 37, offset: 2 * result.minimumPageBytes, size: 3 * result.minimumPageBytes },
+    { head: 35, offset: 0, size: 3 * result.minimumPageBytes },
+  ])
+  expect(result.materialized).toEqual([result.minimumPageBytes, 3 * result.minimumPageBytes])
   expect(result.wrongOwner).toEqual(ownerChanged)
   expect(result.wrongBlob).toEqual(error('Invalid wide search packed window byte count'))
   expect(result.staleRead).toEqual(ownerChanged)
@@ -272,4 +267,97 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
   expect(result.wrongLegacyLength).toEqual(error('Invalid wide search page byte count'))
   expect(result.missing).toEqual(error('Wide search stored page is unavailable'))
   expect(pageErrors).toEqual([])
+})
+
+const pageBytes = 128
+
+function readerFixture(layout: 'packed' | 'pages' = 'packed', corrupt = 0) {
+  const windows: CorpusWindow[] = [1, 5, 9].map(first => ({
+    length: pageBytes * 4,
+    parts: Array.from({ length: 4 }, (_, i) => {
+      const number = first + i
+      return {
+        number, offset: (number - 1) * pageBytes, length: pageBytes,
+        documentCount: 1, firstArticleId: number, lastArticleId: number,
+        sha256: createHash('sha256').update(new Uint8Array(pageBytes).fill(number)).digest('hex'),
+      }
+    }),
+  }))
+  const cache = { pages: new Map<number, Uint8Array<ArrayBuffer>>(), bytes: 0 }
+  const reads: number[][] = []
+  const controller = new AbortController()
+  let active = false
+  const reader = createWideSearchReader({
+    async readWindow(owner, window, parts) {
+      if (active) throw new Error('Overlapping storage reads')
+      active = true
+      reads.push(parts.map(part => part.number))
+      await Promise.resolve()
+      active = false
+      const shared = owner.layout === 'packed' && parts.length > 1 ? new ArrayBuffer(window.length) : undefined
+      return parts.map(part => {
+        const bytes = shared ? new Uint8Array(shared, part.offset - window.parts[0].offset, part.length)
+          : new Uint8Array(part.length)
+        return bytes.fill(part.number === corrupt ? 0 : part.number)
+      })
+    },
+  }, { owner: 'fixture', layout }, windows, cache, controller.signal, signal => signal.throwIfAborted())
+  return { ...reader, cache, reads, controller }
+}
+
+test('wide search reader keeps page and bytes paired when only one more page fits', async () => {
+  const { scan, cache, reads } = readerFixture()
+  cache.pages.set(2, new Uint8Array(pageBytes).fill(2))
+  cache.bytes = maxVerifiedPageCacheBytes - pageBytes // Model earlier retained windows without allocating 32 MiB.
+  for (let pass = 0; pass < 2; pass++) {
+    const seen: number[] = []
+    await scan((bytes, part) => {
+      expect(bytes[0]).toBe(part.number)
+      seen.push(part.number)
+    })
+    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    expect(cache.bytes).toBe(maxVerifiedPageCacheBytes)
+    expect(cache.pages.get(1)?.buffer.byteLength).toBe(pageBytes)
+  }
+  expect(reads).toEqual([[1, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [3, 4], [5, 6, 7, 8], [9, 10, 11, 12]])
+})
+
+test('wide search reader batches sparse selections by window and reuses verified pages', async () => {
+  for (const layout of ['packed', 'pages'] as const) {
+    const { scan, reads, cache } = readerFixture(layout)
+    const wanted = new Map([[10, true], [3, true], [1, true]])
+    for (let pass = 0; pass < 2; pass++) {
+      const seen: number[] = []
+      await scan(bytes => seen.push(bytes[0]), wanted)
+      expect(seen).toEqual([1, 3, 10])
+    }
+    expect(reads).toEqual([[1, 3], [10]])
+    expect(cache.bytes).toBe(3 * pageBytes)
+    expect(cache.pages.get(1)?.buffer.byteLength).toBe(pageBytes)
+  }
+})
+
+test('wide search reader rejects a corrupt window before exposing or retaining any of its pages', async () => {
+  const { scan, reads, cache } = readerFixture('packed', 4)
+  const seen: number[] = []
+  await expect(scan(bytes => seen.push(bytes[0]))).rejects.toThrow('Invalid wide search page digest')
+  expect(seen).toEqual([])
+  expect(reads).toEqual([[1, 2, 3, 4]])
+  expect(cache.pages.size).toBe(0)
+  expect(cache.bytes).toBe(0)
+})
+
+test('wide search reader stops on cancellation and accounts for the preceding shared buffer once', async () => {
+  const { scan, reads, cache, controller } = readerFixture()
+  const reason = new Error('Canceled during visit')
+  const seen: number[] = []
+  await expect(scan(bytes => {
+    seen.push(bytes[0])
+    if (bytes[0] === 5) controller.abort(reason)
+  })).rejects.toBe(reason)
+  expect(seen).toEqual([1, 2, 3, 4, 5])
+  expect(reads).toEqual([[1, 2, 3, 4], [5, 6, 7, 8]])
+  expect(cache.pages.size).toBe(4)
+  expect(cache.pages.get(1)?.buffer).toBe(cache.pages.get(4)?.buffer)
+  expect(cache.bytes).toBe(4 * pageBytes)
 })

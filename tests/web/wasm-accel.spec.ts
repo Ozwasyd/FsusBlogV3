@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { test } from '@playwright/test'
+import { origin, serveSearchModule } from './wide-search-fixture'
 import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/contracts/aeds'
 import { ByteView, decodePod, PodReader, PodWriter, strictUtf8ByteLength, toHex, writePod } from '../../web/contracts/binary'
 import { decodePowChallenge, encodePowProof } from '../../web/contracts/pow-codec'
@@ -38,7 +39,7 @@ import {
   withFspkPostingsWasm,
   withFspkScorePageWasm,
 } from '../../web/contracts/wasm-accel'
-import { FrameType, WireLayouts as L } from '../../web/contracts/wire.generated'
+import { FrameType, WireHeaders, WireLayouts as L, WireRoutes } from '../../web/contracts/wire.generated'
 
 function refCrc16(payload: Uint8Array): number {
   let crc = 0xffff
@@ -280,7 +281,9 @@ interface SyntheticTerm {
 function buildSyntheticFspkPage(
   docs: SyntheticDoc[],
   terms: SyntheticTerm[],
-  { categories = [], tags = [] }: { categories?: readonly string[]; tags?: readonly string[] } = {},
+  { categories = [], tags = [], minimumBytes = 0 }: {
+    categories?: readonly string[]; tags?: readonly string[]; minimumBytes?: number
+  } = {},
 ): Uint8Array<ArrayBuffer> {
   const enc = new TextEncoder()
   const sortedTerms = [...terms].sort((a, b) => (a.hash >>> 0) - (b.hash >>> 0))
@@ -334,7 +337,7 @@ function buildSyntheticFspkPage(
   const tagAt = align8(categoryAt + categoryStrings.length * L.SearchDictionaryRecordSize)
   const tagRefAt = align8(tagAt + tagStrings.length * L.SearchDictionaryRecordSize)
   const stringAt = align8(tagRefAt + referenceCount * 2)
-  const postingAt = align8(stringAt + stringLen)
+  const postingAt = align8(Math.max(stringAt + stringLen, minimumBytes - L.SearchPackagePayloadOffset))
   const shardLen = postingAt + postingLen
   const totalLen = L.SearchPackagePayloadOffset + shardLen
 
@@ -527,6 +530,37 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
 })
 
+test('Global statistics flag all possible scoring pages while counting every document', () => {
+  function shard(id: number, terms: string[], title = 'Guide') {
+    return buildSyntheticFspkPage([{ id, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }],
+      terms.map((term, pos) => ({
+        hash: hashTerm32(term), idf: 1,
+        postings: [{ docId: id, titleBucket: 0, metaBucket: 0, bodyBucket: 1,
+          positions: [{ pos, width: term === '中文' ? 2 : 1, field: 4 }] }],
+      })))
+  }
+  const pages = [shard(1, ['alpha', 'beta']), shard(2, [], 'Alpine'), shard(3, ['gamma']),
+    shard(4, ['中文']), shard(5, ['the']), buildSyntheticFspkPage([], [])]
+  for (const page of pages) validateCorpusPage(page)
+  const cases: [string, number[]][] = [
+    ['"alpha beta"', [1]], ['alpha beta gamma', [1, 3]], ['al', [2]], ['中文', [4]], ['the', [5]], ['omega', []],
+  ]
+  for (const [query, expected] of cases) {
+    const plan = planLocalSearchQuery(query)
+    const stats = createGlobalCorpusStats()
+    const candidates = pages.map(page => accumulateGlobalCorpusStats(page, plan, stats))
+    finalizeGlobalCorpusStats(stats)
+    assert.equal(stats.totalDocs, 5)
+    assert.equal(stats.totalDocLength, 500)
+    assert.deepEqual(candidates.flatMap((keep, i) => keep ? [i + 1] : []), expected, query)
+    const score = (page: Uint8Array) => scoreAdmittedCorpusPageGlobal(page, plan, stats)
+    const full = pages.flatMap(score)
+    assert.deepEqual(pages.filter((_, i) => candidates[i]).flatMap(score), full, query)
+    if (query === 'alpha beta gamma') assert.deepEqual(full.map(hit => [hit.id, hit.tier]), [[1, 1]])
+    if (query === 'al') assert.deepEqual(full.map(hit => hit.id), [2])
+  }
+})
+
 test('Global short prefixes count shared metadata and preserve mixed-script ranking across FSPK pages', () => {
   const doc = { summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }
   const first = buildSyntheticFspkPage([
@@ -576,6 +610,113 @@ test('Global short prefixes count shared metadata and preserve mixed-script rank
   assert.equal(firstPage.items[0].title, 'ＡＬＰＨＡ notes')
   assert.equal(firstPage.items[0].category.name, 'Alpine')
   assert.deepEqual(firstPage.items[0].tags.map(tag => tag.name), ['Signal'])
+})
+
+test('cold wide search seals only pinned pages and reuses admission after query cancellation', async ({ page }) => {
+  const titles = ['Alpha', 'Alpine', 'Beta', 'Delta', 'Gamma']
+  const payload = new Uint8Array(L.SearchWideManifestHeaderSize + titles.length * L.SearchWideManifestPageRecordSize)
+  const view = new DataView(payload.buffer)
+  view.setInt32(0, L.SearchWideManifestVersion, true)
+  view.setBigInt64(4, 7n, true)
+  view.setInt32(12, titles.length, true)
+  view.setInt32(16, titles.length, true)
+  let offset = 0
+  const pages = titles.map((title, i) => {
+    // Four padded string pools fill the verified cache. Only the fifth page contains Gamma.
+    const bytes = buildSyntheticFspkPage([
+      { id: i + 1, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 },
+    ], [], { minimumBytes: (i === 4 ? 1 : 8) * 1024 * 1024 })
+    const sha = crypto.createHash('sha256').update(bytes).digest()
+    const at = L.SearchWideManifestHeaderSize + i * L.SearchWideManifestPageRecordSize
+    view.setInt32(at, i + 1, true)
+    view.setInt32(at + 4, 1, true)
+    view.setInt32(at + 8, i + 1, true)
+    view.setInt32(at + 12, i + 1, true)
+    view.setBigInt64(at + 16, BigInt(offset), true)
+    view.setInt32(at + 24, bytes.length, true)
+    payload.set(sha, at + 28)
+    offset += bytes.length
+    return { body: Buffer.from(bytes.buffer), etag: `"${sha.toString('hex')}"` }
+  })
+  view.setBigInt64(20, BigInt(offset), true)
+  const digest = crypto.createHash('sha256').update('public-search-fspk-manifest-v1')
+    .update(payload.subarray(12, 28)).update(payload.subarray(L.SearchWideManifestHeaderSize)).digest()
+  payload.set(digest, 28)
+  const manifest = Buffer.from(encodeFrame(FrameType.PublicSearchWideManifest, payload))
+  const headers = {
+    'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream',
+    [WireHeaders.SearchIndexGeneration]: '7', [WireHeaders.SearchCorpusDigest]: digest.toString('hex'),
+    [WireHeaders.SearchIndexPages]: String(pages.length),
+  }
+  let heads = 0
+  let downloads = 0
+  await page.route(`${origin}/**`, async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><script type="module">
+      import { createWideSearch } from '/src/wideSearch.ts'
+      import { decodeLocalSearchResult } from '/contracts/local-search.ts'
+      globalThis.fixture = { wide: createWideSearch(), decode: decodeLocalSearchResult }
+    </script>` })
+    if (path === WireRoutes.PublicSearchWideManifest) {
+      if (route.request().method() === 'HEAD') return route.fulfill({
+        status: 204, headers: { ...headers, [WireHeaders.SearchIndexGeneration]: ++heads === 2 ? '8' : '7' },
+      })
+      return route.fulfill({ headers, body: manifest })
+    }
+    const part = pages.find((_, i) => path === WireRoutes.PublicSearchWidePage.replace('{page}', String(i + 1)))
+    if (part) {
+      downloads++
+      return route.fulfill({ headers: { ...headers, ETag: part.etag }, body: part.body })
+    }
+    return serveSearchModule(route, path)
+  })
+  await page.goto(origin)
+  const outcome = await page.evaluate(async () => {
+    const { wide, decode } = (globalThis as typeof globalThis & { fixture: {
+      wide: ReturnType<typeof import('../../web/src/wideSearch').createWideSearch>
+      decode: typeof decodeLocalSearchResult
+    } }).fixture
+    const live = new AbortController().signal
+    let cancel: AbortController | undefined
+    let seals = 0
+    let readBytes = 0
+    const put = IDBObjectStore.prototype.put
+    const read = Blob.prototype.arrayBuffer
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (key === 'packed-corpus' && value.status === 'sealed') seals++
+      if (key === 'packed-corpus' && value.writtenPages === 1) cancel?.abort()
+      return put.call(this, value, key)
+    }
+    try {
+      const stale = await wide.search('al', 1, 10, live).then(() => '', error => error.message)
+      const staleSeals = seals
+      cancel = new AbortController()
+      const canceled = await wide.search('al', 1, 10, cancel.signal)
+        .then(() => false, error => error === cancel?.signal.reason)
+      cancel = undefined
+      const cancelSeals = seals
+      const warm = await wide.search('ga', 1, 10, live)
+      if (!warm?.identity) throw new Error('Missing reused wide corpus')
+      await wide.invalidate(warm.identity)
+      // The only uncached page cannot match. A redundant first pass would materialize it.
+      Blob.prototype.arrayBuffer = function () {
+        readBytes += this.size
+        return read.call(this)
+      }
+      const cold = await wide.search('al', 1, 10, live)
+      if (!cold?.identity) throw new Error('Missing cold wide corpus')
+      return { stale, staleSeals, canceled, cancelSeals, seals, readBytes,
+        warm: decode(warm.frame).items.map(item => item.id), cold: decode(cold.frame).items.map(item => item.id) }
+    } finally {
+      IDBObjectStore.prototype.put = put
+      Blob.prototype.arrayBuffer = read
+    }
+  })
+  assert.deepEqual(outcome, {
+    stale: 'Invalid wide search response pins', staleSeals: 0, canceled: true, cancelSeals: 1,
+    seals: 2, readBytes: 0, warm: [5], cold: [2, 1],
+  })
+  assert.equal(downloads, 3 * pages.length)
 })
 
 test('Wasm FSPK extraction clears posting presence for a shard with no terms', () => {
