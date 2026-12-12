@@ -147,7 +147,7 @@ public:
     [[nodiscard]] bool is_draining() const noexcept { return quic_.is_draining(); }
     [[nodiscard]] bool is_closed() const noexcept { return quic_.is_closed(); }
     [[nodiscard]] bool is_going_away() const noexcept { return local_goaway_sent_; }
-    [[nodiscard]] std::size_t active_stream_count() const noexcept { return active_req_streams_; }
+    [[nodiscard]] std::size_t active_stream_count() const noexcept { return req_slots_.active(); }
     [[nodiscard]] std::size_t allocated_req_slots() const noexcept { return req_slots_.size(); }
     [[nodiscard]] quic::QuicConnection& quic() noexcept { return quic_; }
     [[nodiscard]] const quic::QuicConnection& quic() const noexcept { return quic_; }
@@ -231,7 +231,6 @@ private:
         }
     };
 
-    static constexpr std::uint64_t kEmptyReqSlot = std::numeric_limits<std::uint64_t>::max();
     static constexpr std::size_t kNoReqSlot = std::numeric_limits<std::size_t>::max();
 
     quic::QuicConnection quic_;
@@ -252,12 +251,7 @@ private:
     bool any_bidi_accepted_ = false;
 
     std::unordered_map<std::uint64_t, UniStreamState> peer_uni_streams_;
-    // Flat zero-node-alloc pooled request-stream table (linear scan <=16 + hash index >16, O(1) swap-remove respond queue).
-    std::vector<std::uint64_t> req_slot_ids_;
-    std::unordered_map<std::uint64_t, std::size_t> req_slot_map_;
-    std::deque<RequestStream> req_slots_;
-    std::vector<std::size_t> free_req_slots_;
-    std::size_t active_req_streams_ = 0;
+    quic::StreamSlots<RequestStream> req_slots_;
     std::size_t paced_file_streams_ = 0;
     std::vector<quic::QuicStreamEvent> events_scratch_;
     std::vector<std::size_t> respond_rr_order_;

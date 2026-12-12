@@ -702,6 +702,156 @@ void test_quic_key_update_soak() {
           "Automatic 1-RTT rotation at the actual AES-GCM threshold bounds recovery storage");
 }
 
+void test_stream_slots() {
+    struct Slot {
+        std::uint64_t id = 0;
+        std::size_t slot_idx = 0;
+        bool dirty = false;
+        void reset_for_reuse() noexcept { dirty = false; }
+    };
+    using Slots = quic::StreamSlots<Slot>;
+    Slots slots;
+    constexpr std::size_t count = 65;
+    constexpr auto last = (std::uint64_t{1} << 62) - 1;
+    std::array<Slot*, count> addresses{};
+    std::array<std::uint64_t, count> ids;
+    ids.fill(Slots::empty);
+    const auto verify = [&] {
+        std::size_t active = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            require(slots.id(i) == ids[i] && &slots[i] == addresses[i], "Growing the index preserves slot identity");
+            if (ids[i] == Slots::empty) continue;
+            ++active;
+            require(slots.find(ids[i]) == i && slots[i].id == ids[i] && slots[i].dirty,
+                    "Lookup preserves the full stream ID across collisions and reuse");
+        }
+        require(slots.active() == active && slots.find(Slots::empty) == Slots::missing,
+                "Free slots never match a lookup or count as active");
+    };
+    // Force one long chain across the promotion and two table growths.
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto id = last - 2048 * i;
+        auto& slot = slots.open(id);
+        require(slot.slot_idx == i, "New stream slots are dense");
+        slot.dirty = true;
+        addresses[i] = &slot;
+        ids[i] = id;
+        verify();
+    }
+    for (std::size_t round = 0; round < 12; ++round) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto idx = (i * 17 + round) % count;
+            const auto old = std::exchange(ids[idx], Slots::empty);
+            slots.release(idx);
+            slots.release(idx); // A redundant release must not duplicate a free slot.
+            require(slots.find(old) == Slots::missing, "Removed IDs cannot alias recycled streams");
+            verify();
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto id = ((round * count + i) << 2) | (i % 4);
+            auto& slot = slots.open(id);
+            require(slot.slot_idx < count && !slot.dirty, "Recycled slots start clean without growing the pool");
+            ids[slot.slot_idx] = id;
+            slot.dirty = true;
+            verify();
+        }
+    }
+}
+
+
+void test_stream_writes() {
+    using namespace quic;
+    using Result = QuicConnection::InlineH3WriteResult;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("writes01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("writes02")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("writes03")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    QuicConnection cli(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    QuicConnection srv(cfg, server_id, initial, client_id, now);
+    const auto pump = [&](int turns) {
+        for (int i = 0; i < turns; ++i) {
+            cli.on_timeout(now);
+            cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); }, 64);
+            now += 500'000;
+            srv.on_timeout(now);
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        }
+    };
+    pump(16);
+    require(cli.is_established() && srv.is_established(), "Stream write handshake");
+    const auto open = [&] {
+        const auto sid = cli.open_local_bidi_stream().value();
+        require(cli.write_stream(sid, as_bytes("Q"), true) == 1, "Submit a request");
+        pump(4);
+        std::vector<std::uint8_t> bytes;
+        bool fin = false;
+        require(srv.read_stream(sid, bytes, 1, fin) == 1 && fin, "Read request through FIN");
+        return sid;
+    };
+    const auto deliver = [&](std::uint64_t sid, std::string_view expected) {
+        require(!srv.stream_can_send_more(sid) && !srv.write_stream(sid, as_bytes("extra")),
+                "A queued FIN prevents further writes");
+        pump(8);
+        std::vector<std::uint8_t> bytes;
+        bool fin = false;
+        require(cli.read_stream(sid, bytes, 1024, fin) == expected.size() && fin &&
+                std::ranges::equal(bytes, as_bytes(expected)), "Stream parts arrive in order with one final offset");
+    };
+    const auto prefix = as_bytes("H"), block = as_bytes("123"), data = as_bytes("D"), body = as_bytes("abc");
+    const auto sid = open();
+    require(srv.write_h3_response_inline(sid, prefix, block, false, data, body, 5) == Result::Complete,
+            "One byte below high water allows the complete DATA frame");
+    deliver(sid, "H123Dabc");
+    const auto headers = open();
+    require(srv.write_h3_response_inline(headers, prefix, block, true, data, body, 5) == Result::Complete,
+            "HEADERS with FIN exclude any supplied DATA");
+    deliver(headers, "H123");
+    const auto pending = open();
+    require(srv.write_stream(pending, as_bytes("x")) == 1 &&
+            srv.write_h3_response_inline(pending, prefix, block, false, data, body, 5) == Result::HeadersOnly &&
+            srv.stream_send_buffered(pending) == 5 && srv.write_stream_pair(pending, data, body, true) == 4,
+            "High water includes the old queue and both header parts");
+    deliver(pending, "xH123Dabc");
+
+    // Vary the size and overwrite the source immediately. A reused buffer
+    // must not borrow the old owner or expose any bytes from the previous send.
+    for (std::size_t n : {48uz * 1024, 40uz * 1024, 64uz * 1024, 33uz * 1024}) {
+        const auto next = open();
+        const auto tag = static_cast<std::uint8_t>(n >> 10);
+        std::vector<std::uint8_t> payload(n, tag);
+        require(srv.write_h3_response_inline(next, prefix, block, false, data, payload, 5) == Result::Complete,
+                "Queue a complete inline response above the slot retention limit");
+        std::ranges::fill(payload, 0);
+        pump(128);
+        std::vector<std::uint8_t> received;
+        bool fin = false;
+        require(cli.read_stream(next, received, n + 64, fin) == n + 5 && fin &&
+                std::ranges::equal(std::span(received).first(5), as_bytes("H123D")) &&
+                std::ranges::all_of(std::span(received).subspan(5), [tag](auto byte) { return byte == tag; }),
+                "An inline send owns exactly its original bytes through acknowledgement");
+    }
+
+    const auto full = open();
+    constexpr auto limit = QuicConnection::MaxStreamSendBuffer;
+    std::vector<std::uint8_t> fill(limit - 6, 0x53);
+    require(srv.write_stream(full, fill) == fill.size() &&
+            srv.write_h3_response_inline(full, prefix, block, false, data, body, limit) == Result::HeadersOnly &&
+            srv.stream_send_room(full) == 2, "An oversized DATA frame leaves both of its parts unqueued");
+    require(srv.write_h3_response_inline(full, prefix, block, false, {}, {}, limit) == Result::Failed &&
+            srv.stream_send_room(full) == 2, "A short buffer rejects both header parts atomically");
+    require(srv.write_stream_pair(full, data, body, true) == 2 && srv.stream_send_room(full) == 0,
+            "A partial pair fills the remaining space");
+    pump(12);
+    require(srv.stream_can_send_more(full) && srv.write_stream(full, body.subspan(1), true) == 2,
+            "An ACK opens space and a partial pair did not prematurely queue FIN");
+}
+
+
 void test_quic_connection_and_recovery() {
     using namespace quic;
     auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
@@ -2558,7 +2708,7 @@ void test_phase43_quic_large_stream_and_scalability() {
         }
         require(cli.is_established() && srv.is_established(), "Phase 43 loss/scale handshake established");
 
-        // Open 250 idle streams (>16 threshold -> activates stream_slot_map_) and 2 active streams (total 252 <= 256 max)!
+        // Exercise the promoted stream index with 250 idle streams and two active streams.
         for (int i = 0; i < 250; ++i) {
             require(cli.open_local_bidi_stream().has_value(), "Open idle stream in 256-stream pool");
         }
@@ -2921,6 +3071,8 @@ const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives",
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
 const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
+const fsus::test::Registrar reg_quic_slots{"quic", "stream_slots", fsus::test::Tier::Fast, test_stream_slots};
+const fsus::test::Registrar reg_quic_writes{"quic", "stream_writes", fsus::test::Tier::Fast, test_stream_writes};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::test::Tier::Fast, test_http3_critical_streams};

@@ -11,6 +11,92 @@ import fsus.quic.tls;
 
 export namespace fsus::quic {
 
+// Both QUIC and HTTP/3 retain stable stream objects. Scan just their IDs for
+// small connections. Above that threshold keep bucket heads and links in one
+// array indexed by bucket and slot respectively. No per-stream hash nodes.
+template<class State>
+class StreamSlots {
+public:
+    static constexpr auto empty = std::numeric_limits<std::uint64_t>::max();
+    static constexpr auto missing = std::numeric_limits<std::size_t>::max();
+
+    [[nodiscard]] std::size_t size() const noexcept { return ids_.size(); }
+    [[nodiscard]] std::size_t active() const noexcept { return size() - free_.size(); }
+    [[nodiscard]] std::uint64_t id(std::size_t i) const noexcept { return ids_[i]; }
+    [[nodiscard]] State& operator[](std::size_t i) noexcept { return slots_[i]; }
+    [[nodiscard]] const State& operator[](std::size_t i) const noexcept { return slots_[i]; }
+
+    [[nodiscard]] std::size_t find(std::uint64_t id) const noexcept {
+        if (id == empty) return missing;
+        if (links_.empty()) {
+            for (std::size_t i = 0; i < ids_.size(); ++i) {
+                if (ids_[i] == id) return i;
+            }
+        } else {
+            for (auto i = links_[bucket(id)].head; i != missing; i = links_[i].next) {
+                if (ids_[i] == id) return i;
+            }
+        }
+        return missing;
+    }
+
+    // The caller has already checked uniqueness and the stream limit.
+    [[nodiscard]] State& open(std::uint64_t id) {
+        std::size_t i;
+        if (free_.empty()) {
+            i = ids_.size();
+            if (i >= 16 && i >= links_.size()) {
+                links_.assign(std::bit_ceil(i + 1), Link{});
+                // Every existing slot is live when the free list is empty.
+                for (std::size_t j = 0; j < i; ++j) link(j);
+            }
+            if (i == slots_.size()) slots_.emplace_back();
+            ids_.push_back(id);
+        } else {
+            i = free_.back();
+            free_.pop_back();
+            ids_[i] = id;
+        }
+        if (!links_.empty()) link(i);
+        auto& slot = slots_[i];
+        slot.id = id;
+        slot.slot_idx = i;
+        return slot;
+    }
+
+    void release(std::size_t i) {
+        if (i >= ids_.size() || ids_[i] == empty) return;
+        free_.push_back(i);
+        if (!links_.empty()) {
+            auto* cursor = &links_[bucket(ids_[i])].head;
+            while (*cursor != missing && *cursor != i) cursor = &links_[*cursor].next;
+            if (*cursor == i) *cursor = links_[i].next;
+        }
+        ids_[i] = empty;
+        slots_[i].reset_for_reuse();
+    }
+
+private:
+    struct Link {
+        std::size_t head = missing;
+        std::size_t next = missing;
+    };
+    [[nodiscard]] std::size_t bucket(std::uint64_t id) const noexcept {
+        // Consecutive IDs of one QUIC stream type differ by four.
+        const auto seq = id >> 2;
+        return ((seq ^ (seq >> 16)) + (id & 3) * 0x9e3779b9u) & (links_.size() - 1);
+    }
+    void link(std::size_t i) noexcept {
+        auto& head = links_[bucket(ids_[i])].head;
+        links_[i].next = std::exchange(head, i);
+    }
+
+    std::deque<State> slots_;
+    std::vector<std::uint64_t> ids_;
+    std::vector<std::size_t> free_;
+    std::vector<Link> links_;
+};
+
 enum class QuicRole : std::uint8_t { Server = 0, Client = 1 };
 
 enum class QuicState : std::uint8_t {
@@ -246,6 +332,8 @@ private:
         }
     };
 
+    static constexpr std::size_t RetainedSendBytes = 32 * 1024;
+
     struct ByteQueue {
         std::vector<std::uint8_t> buf;
         std::size_t head = 0;
@@ -254,17 +342,18 @@ private:
         [[nodiscard]] bool empty() const noexcept { return head == buf.size(); }
         void clear() noexcept { buf.clear(); head = 0; }
 
-        void append(std::span<const std::uint8_t> data) {
-            if (data.empty()) return;
-            if (head > 0 && head == buf.size()) {
-                buf.clear();
-                head = 0;
-            } else if (head >= 8192 && head * 2 >= buf.size()) {
-                const std::size_t rem = buf.size() - head;
+        void compact_if_needed() noexcept {
+            if (head >= 8192 && head * 2 >= buf.size()) {
+                const auto rem = size();
                 std::memmove(buf.data(), buf.data() + head, rem);
                 buf.resize(rem);
                 head = 0;
             }
+        }
+
+        void append(std::span<const std::uint8_t> data) {
+            if (data.empty()) return;
+            compact_if_needed();
             const std::size_t off = buf.size();
             if (data.size() >= 64 * 1024 && data.size() <= buf.capacity() - off) {
                 buf.insert(buf.end(), data.data(), data.data() + data.size());
@@ -274,19 +363,36 @@ private:
             std::memcpy(buf.data() + off, data.data(), data.size());
         }
 
+        // Each part has already been bounded against the remaining send
+        // budget. Reserve once and construct bytes directly from each span.
+        void append_parts(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b,
+                          std::span<const std::uint8_t> c = {}, std::span<const std::uint8_t> d = {}) {
+            compact_if_needed();
+            const auto total = a.size() + b.size() + c.size() + d.size();
+            if (total > buf.capacity() - buf.size()) {
+                auto growth = buf.capacity() * 2;
+                if (buf.empty()) growth = std::min(growth, RetainedSendBytes);
+                buf.reserve(std::max(growth, buf.size() + total));
+            }
+            const auto add = [this](std::span<const std::uint8_t> part) {
+                if (!part.empty()) buf.insert(buf.end(), part.data(), part.data() + part.size());
+            };
+            add(a);
+            add(b);
+            add(c);
+            add(d);
+        }
+
+        // ACKs only advance the offset. A finished stream never needs to
+        // move its unacknowledged suffix just to discard it on the next ACK.
+        void discard_prefix(std::size_t n) noexcept {
+            if (n >= size()) clear();
+            else head += n;
+        }
+
         void consume_prefix(std::size_t n) noexcept {
-            if (n >= buf.size() - head) {
-                buf.clear();
-                head = 0;
-                return;
-            }
-            head += n;
-            if (head >= 8192 && head * 2 >= buf.size()) {
-                const std::size_t rem = buf.size() - head;
-                std::memmove(buf.data(), buf.data() + head, rem);
-                buf.resize(rem);
-                head = 0;
-            }
+            discard_prefix(n);
+            compact_if_needed();
         }
 
         [[nodiscard]] std::span<const std::uint8_t> slice(std::size_t off, std::size_t len) const noexcept {
@@ -490,6 +596,22 @@ private:
         std::size_t rr_pos = std::numeric_limits<std::size_t>::max();
         std::size_t tx_ready_pos = std::numeric_limits<std::size_t>::max();
 
+        [[nodiscard]] bool accepts_writes() const noexcept {
+            return !tx_fin_queued && !tx_reset_queued && !tx_reset_sent && !peer_stopped_sending;
+        }
+
+        [[nodiscard]] std::size_t send_room() const noexcept {
+            return tx_buf.size() < MaxStreamSendBuffer ? MaxStreamSendBuffer - tx_buf.size() : 0;
+        }
+
+        void trim_sent_prefix() noexcept {
+            if (in_flight_chunks == 0 && tx_retransmit.empty() && tx_next_off > tx_ack_base_off) {
+                tx_buf.discard_prefix(static_cast<std::size_t>(tx_next_off - tx_ack_base_off));
+                tx_ack_base_off = tx_next_off;
+                tx_acked_gaps.clear();
+            }
+        }
+
         void discard_rx_storage() noexcept {
             if (rx_ranges.capacity() > 128) std::vector<RxRange>{}.swap(rx_ranges);
             rx_ranges.clear();
@@ -511,7 +633,7 @@ private:
             rx_max_data_dirty = false;
             stop_sending_queued = false;
             stop_sending_error = 0;
-            if (tx_buf.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(tx_buf.buf);
+            if (tx_buf.buf.capacity() > RetainedSendBytes) std::vector<std::uint8_t>{}.swap(tx_buf.buf);
             tx_buf.clear();
             tx_ack_base_off = 0;
             tx_next_off = 0;
@@ -532,7 +654,6 @@ private:
         }
     };
 
-    static constexpr std::uint64_t kEmptyStreamSlot = std::numeric_limits<std::uint64_t>::max();
     static constexpr std::size_t kNoStreamSlot = std::numeric_limits<std::size_t>::max();
 
     // O(1) zero-allocation sliding-window closed peer stream tracker (RFC 9000 §3.2):
@@ -629,11 +750,7 @@ private:
     PacketKeys prev_rx_app_keys_{};
 
     std::array<SpaceState, NumSpaces> spaces_{};
-    // Flat zero-node-alloc pooled QUIC stream table (contiguous ID scan <=16 + hash index >16, O(1) active-ready queue).
-    std::vector<std::uint64_t> stream_slot_ids_;
-    std::unordered_map<std::uint64_t, std::size_t> stream_slot_map_;
-    std::deque<StreamState> stream_slots_;
-    std::vector<std::size_t> free_stream_slots_;
+    StreamSlots<StreamState> stream_slots_;
     std::vector<std::size_t> stream_rr_slots_;
     std::vector<std::size_t> tx_ready_slots_;
     std::size_t stream_rr_cursor_ = 0;
@@ -746,7 +863,7 @@ private:
     [[nodiscard]] StreamState* find_stream(const SentStreamChunk& chunk) noexcept {
         // ACKs normally point to pinned slots. Credit and STOP_SENDING
         // references may outlive a stream, so always verify the full ID.
-        if (chunk.slot < stream_slot_ids_.size() && stream_slot_ids_[chunk.slot] == chunk.stream_id)
+        if (chunk.slot < stream_slots_.size() && stream_slots_.id(chunk.slot) == chunk.stream_id)
             return &stream_slots_[chunk.slot];
         return find_stream(chunk.stream_id);
     }

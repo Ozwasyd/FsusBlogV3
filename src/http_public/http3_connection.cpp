@@ -127,42 +127,11 @@ ServerConnection::ServerConnection(const quic::QuicConnectionConfig& cfg,
 ServerConnection::~ServerConnection() = default;
 
 std::size_t ServerConnection::find_req_slot(std::uint64_t sid) const noexcept {
-    if (!req_slot_map_.empty()) {
-        auto it = req_slot_map_.find(sid);
-        return (it != req_slot_map_.end()) ? it->second : kNoReqSlot;
-    }
-    const std::size_t n = req_slot_ids_.size();
-    const std::uint64_t* ids = req_slot_ids_.data();
-    for (std::size_t i = 0; i < n; ++i) {
-        if (ids[i] == sid) return i;
-    }
-    return kNoReqSlot;
+    return req_slots_.find(sid);
 }
 
 ServerConnection::RequestStream& ServerConnection::open_req_slot(std::uint64_t sid) {
-    std::size_t idx = 0;
-    if (!free_req_slots_.empty()) {
-        idx = free_req_slots_.back();
-        free_req_slots_.pop_back();
-    } else {
-        idx = req_slots_.size();
-        req_slots_.emplace_back();
-        req_slot_ids_.push_back(kEmptyReqSlot);
-    }
-    req_slot_ids_[idx] = sid;
-    if (!req_slot_map_.empty()) {
-        req_slot_map_.emplace(sid, idx);
-    } else if (req_slot_ids_.size() > 16) {
-        req_slot_map_.reserve(req_slot_ids_.size() * 2);
-        for (std::size_t i = 0; i < req_slot_ids_.size(); ++i) {
-            if (req_slot_ids_[i] != kEmptyReqSlot) req_slot_map_.emplace(req_slot_ids_[i], i);
-        }
-    }
-    ++active_req_streams_;
-    auto& st = req_slots_[idx];
-    st.id = sid;
-    st.slot_idx = idx;
-    return st;
+    return req_slots_.open(sid);
 }
 
 void ServerConnection::ensure_local_uni_streams() {
@@ -466,11 +435,7 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
         if (!respond_rr_order_.empty()) respond_rr_cursor_ %= respond_rr_order_.size();
         else respond_rr_cursor_ = 0;
     }
-    st.reset_for_reuse();
-    req_slot_ids_[idx] = kEmptyReqSlot;
-    if (!req_slot_map_.empty()) req_slot_map_.erase(sid);
-    --active_req_streams_;
-    free_req_slots_.push_back(idx);
+    req_slots_.release(idx);
 }
 
 bool ServerConnection::emit_413_and_reject(std::uint64_t sid) {
