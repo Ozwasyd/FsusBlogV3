@@ -39,6 +39,7 @@ import {
   initWasmAccelFromModule,
   isWasmAccelReady,
   murmur32Wasm,
+  prepareFspkPrefixesWasm,
   sha256OnceWasm,
   solvePowBatchWasm,
   withFspkPostingsWasm,
@@ -785,6 +786,12 @@ test('Short prefix counts match independent word and subword splits in each fiel
     'a\x109x a\x199ab \x109x \x19ab Re\x10 \x00Rea',
     'a'.repeat(96) + 'Reader' + 'rR'.repeat(100) + 'Reader',
     'ＲＥＡＤ 中英混排 ｘＲｅａｄｅｒ ０９８７',
+    ...[20, 21, 22].map(n => 'Reader'.padStart(n) + '中'), // 23, 24 and 25 UTF-8 bytes.
+    '一Reader\u9fff，９９８！xＢＢｂc　xＲｅａｄｅｒ、Rea。ｘ９９９',
+    '中文xReader！Rea／999：Rea＠999［Reader｀x991｛Reader～Rea',
+    'Reader１２３混排xREaR1234567890 Ｒｅ\u0301ader re\u0301ader',
+    '中文xReader１２３xRea1234567890 Ⓡeader ℜead 𝑅ead ⑨99',
+    'xReader'.repeat(4) + ' \u4dffRea\ua000Rea\u3003Rea\uff00Rea\uff5fRea',
     'ZZZBBBabc0a00x99aa x9XbbB XBb 0a1 b1a3',
   ]
   const docs = words.map((value, index) => ({
@@ -833,6 +840,167 @@ test('Global and standalone short prefixes preserve their original length guards
   const duplicate = ['f', ...skipped, 'f']
   assert.deepEqual([...queryCorpusPage(page, [], duplicate).matches], [[1, 2 * score]])
   assert.deepEqual(scoreAdmittedCorpusPage(page, [], duplicate).map(hit => hit.score), [2 * score])
+})
+
+test('Wasm prefix kernels match word boundaries across every SIMD lane and table switch', () => {
+  const enc = new TextEncoder()
+  const prefixes = ['re', 'r', 'bb', '9', '99', '1a', '0', 'a0', 'ab', '1', 'rr', 'x']
+  for (let i = 0; prefixes.length < 64; i++) {
+    prefixes.push(String.fromCharCode(97 + i % 26, 122 - Math.floor(i / 26)))
+  }
+  const counters = [1, 2, 7, 8, 64, 8].map((size, i) => {
+    const list = (i === 5 ? [...prefixes].reverse() : prefixes).slice(0, size)
+    const count = prepareFspkPrefixesWasm(list)
+    assert.ok(count)
+    return { list, count, hits: new Uint32Array(size) }
+  })
+  const samples = [
+    'xResearchResearch2ResearchXMLReader RE Re1 xReEntry xRe3',
+    'xBBbc xREar 99abc x99abc x991 9 X1a 1a3 a0x a\x10x',
+    'a'.repeat(96) + 'Research' + 'x'.repeat(120) + 'Reader Research',
+    'a\x109x a\x199ab \x109x \x19ab Re\x10 \x00Rea',
+    're'.repeat(900) + 're_Re0',
+    '一\u9fff　Reader、xResearch。99abc，x999！Rea［a0x｀xBBbc～Reader',
+    ' '.repeat(37) + '文章Reader' + ' '.repeat(128),
+    prefixes.map(p => p + 'x').join('_'),
+  ]
+  for (const text of samples) {
+    for (let i = 0; i < 14; i++) {
+      const bytes = enc.encode(' '.repeat(i) + text)
+      for (const { list, count, hits } of counters) {
+        hits.fill(999)
+        assert.ok(count(bytes, hits))
+        assert.deepEqual([...hits], list.map(p => referencePrefixHits(text, p)))
+      }
+    }
+  }
+  // A caller can change the original list between fields.
+  const list = ['re']
+  const count = prepareFspkPrefixesWasm(list)!
+  list[0] = 'ab'
+  const hits = new Uint32Array(1)
+  assert.ok(count(enc.encode('Reader'), hits))
+  assert.equal(hits[0], 1)
+})
+
+test('Wasm prefix counts reject partial fields and invalid buffers without publishing results', () => {
+  const group = ['rr', 'ab', 'a0', '1', 'e', '99', 'b', '7']
+  const tooMany = Array.from({ length: 65 }, (_, i) => i.toString(36))
+  for (const bad of [[], [''], ['A'], ['a.'], ['abc'], ['re', 're'], tooMany]) {
+    assert.equal(prepareFspkPrefixesWasm(bad), null)
+  }
+  for (const size of [1, 7, 8]) {
+    const count = prepareFspkPrefixesWasm(group.slice(0, size))!
+    const hits = new Uint32Array(size)
+    for (const len of [0, 1, 2, 11, 12, 13, 23, 24, 25, 127, 128, 129, 2047, 2048]) {
+      const input = new Uint8Array(len + 2).fill(0xff)
+      const body = input.subarray(1, len + 1).fill(114)
+      assert.ok(count(body, hits))
+      assert.equal(hits[0], Number(len > 2))
+      if (len) {
+        body[len - 1] = 0xff
+        assert.equal(count(body, hits), false)
+        assert.equal(hits[0], Number(len > 2))
+      }
+    }
+    const body = new Uint8Array(2048).fill(32)
+    body.set(new TextEncoder().encode('rrr '))
+    hits.fill(999)
+    for (let high = 0x80; high <= 0xff; high++) {
+      // Outside the three probes, in blocks without hits or a live word.
+      body[high] = high
+      assert.equal(count(body, hits), false)
+      body[high] = 32
+    }
+    const enc = new TextEncoder()
+    for (let i = 0; i < 14; i++) {
+      const leading = enc.encode('rrr '.repeat(7) + ' '.repeat(i))
+      for (const tail of [
+        [0xe4, 0xb8], [0xe5, 0x41, 0x81], [0xe4, 0xb7, 0xbf], [0xe5, 0x80, 0x80, 0x80],
+        enc.encode('中Ａrrr'), enc.encode('ｒｒｒ'), enc.encode('全形９'), enc.encode('rr\u0301r'),
+      ]) {
+        assert.equal(count(new Uint8Array([...leading, ...tail]), hits), false)
+      }
+    }
+    assert.equal(count(new Uint8Array(2049), hits), false)
+    assert.equal(count(body, new Uint32Array(size + 1)), false)
+    assert.equal(count(body, new Uint32Array(body.buffer, 0, size)), false)
+    if (typeof SharedArrayBuffer !== 'undefined') {
+      assert.equal(count(new Uint8Array(new SharedArrayBuffer(48)), hits), false)
+      assert.equal(count(body, new Uint32Array(new SharedArrayBuffer(size * 4))), false)
+    }
+    assert.deepEqual(hits, new Uint32Array(size).fill(999))
+    assert.ok(count(body, hits))
+    assert.equal(hits[0], 1)
+  }
+})
+
+test('Long FSPK summaries keep strict UTF-8 decoding and NFKC matches outside the probes', () => {
+  const doc = { title: 'Guide', length: 100, views: 0, publishedAt: 1_700_000_000_000 }
+  const text = (word: string) => ' '.repeat(37) + word + ' '.repeat(150)
+  const page = buildSyntheticFspkPage([
+    { ...doc, id: 1, summary: text('xAlphaAlpha Alpha') },
+    { ...doc, id: 2, summary: text('ＡＬＰＨＡ') },
+    { ...doc, id: 3, summary: text('Al') },
+  ], [])
+  validateCorpusPage(page)
+  const plan = planLocalSearchQuery('al')
+  const stats = createGlobalCorpusStats()
+  const weights = new Float64Array(3)
+  assert.equal(accumulateGlobalCorpusStats(page, plan, stats, weights), true)
+  assert.equal(stats.shortPrefixDfs.get('al'), 2)
+  assert.deepEqual([...weights], [2 * (2.2 * 0.25), 2.2 * 0.25, 0])
+  const view = new DataView(page.buffer, page.byteOffset + L.SearchPackagePayloadOffset)
+  const summary = view.getUint32(56, true) + view.getUint32(view.getUint32(40, true) + 40, true)
+  view.setUint8(summary + 19, 0x80)
+  assert.throws(() => accumulateGlobalCorpusStats(page, plan, createGlobalCorpusStats()), ProtocolError)
+})
+
+test('Long ASCII summary ranking works with an older shared module or no WebAssembly', async ({ page }) => {
+  const summary = 'Alpha xAlphaAlpha '.repeat(8)
+  const bytes = buildSyntheticFspkPage([
+    { id: 1, title: 'Guide', summary, length: 100, views: 0, publishedAt: 1_700_000_000_000 },
+  ], [])
+  await page.route(`${origin}/**`, route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><script type="module">
+      import * as search from '/contracts/local-search.ts'
+      import * as wasm from '/contracts/wasm-accel.ts'
+      import { WASM_ACCEL_BASE64 } from '/contracts/wasm-accel.generated.ts'
+      globalThis.fixture = { search, wasm, source: WASM_ACCEL_BASE64 }
+    </script>` })
+    return serveSearchModule(route, path)
+  })
+  for (const mode of ['current', 'legacy', 'disabled'] as const) {
+    await page.goto(origin) // Each document gets its own runtime singleton.
+    const result = await page.evaluate(async ({ mode, data, summary }) => {
+      const { search, wasm, source } = (globalThis as typeof globalThis & { fixture: {
+        search: typeof import('../../web/contracts/local-search')
+        wasm: typeof import('../../web/contracts/wasm-accel')
+        source: string
+      } }).fixture
+      if (mode === 'disabled') Object.defineProperty(globalThis, 'WebAssembly', { value: undefined })
+      else {
+        // Hide the optional prefix exports while preserving all older exports and binary lengths.
+        const encoded = atob(source)
+        const binary = mode === 'legacy'
+          ? encoded.replaceAll('fspk_ascii_prefix', 'xspk_ascii_prefix').replaceAll('fspk_mixed_prefix', 'xspk_mixed_prefix')
+          : encoded
+        const mod = await WebAssembly.compile(Uint8Array.from(binary, c => c.charCodeAt(0)))
+        if (!await wasm.initWasmAccelFromModule(mod)) throw new Error('Could not initialize module fixture')
+      }
+      const out = new Uint32Array([123])
+      const count = wasm.prepareFspkPrefixesWasm(['al'])!(new TextEncoder().encode(summary), out) ? out[0] : null
+      const plan = search.planLocalSearchQuery('al')
+      const stats = search.createGlobalCorpusStats()
+      const weights = new Float64Array(1)
+      const keep = search.accumulateGlobalCorpusStats(Uint8Array.from(data), plan, stats, weights)
+      return { ready: wasm.isWasmAccelReady(), count, keep, weight: weights[0] }
+    }, { mode, data: [...bytes], summary })
+    assert.deepEqual(result, {
+      ready: mode !== 'disabled', count: mode === 'current' ? 16 : null, keep: true, weight: 16 * (2.2 * 0.25),
+    }, mode)
+  }
 })
 
 test('Global short prefixes count shared metadata and preserve mixed-script ranking across FSPK pages', () => {
@@ -1270,6 +1438,9 @@ test('Wasm fspkAccumulateDfWasm and zero-copy withFspkScorePageWasm match refere
     const snapSpans = spans?.slice()
     // Re-entrant Wasm calls must fail closed to null without mutating borrowed linear memory
     assert.equal(fspkAccumulateDfWasm(shard, [hAlpha]), null)
+    const pending = new Uint32Array([7])
+    assert.equal(prepareFspkPrefixesWasm(['ab'])!(new Uint8Array(128), pending), false)
+    assert.equal(pending[0], 7)
     assert.equal(fspkScorePageWasm(shard, [hAlpha], docs.length), null)
     assert.equal(murmur32Wasm(new TextEncoder().encode('alpha')), null)
     assert.deepEqual(scores, snapScores)
@@ -1636,6 +1807,10 @@ test('Phase 26: Wasm SHA-256 PoW midstate (>=64B prefix), zero-DataView ByteView
   const dfB = fspkAccumulateDfWasm(shardB, [hA, hB])
   assert.ok(dfB !== null)
   assert.deepEqual(Array.from(dfB.dfs), [0, 1])
+  const prefixHits = new Uint32Array(1)
+  assert.ok(prepareFspkPrefixesWasm(['re'])!(enc.encode('Reader '.repeat(160)), prefixHits))
+  assert.equal(prefixHits[0], 160)
+  assert.deepEqual(fspkAccumulateDfWasm(shardB, [hA, hB]), dfB)
   // Large hash (>1024B) spills to DATA_OFFSET and invalidates staged shard cleanly
   assert.ok(crc16Wasm(new Uint8Array(2048)) !== null)
   const dfA2 = fspkAccumulateDfWasm(shardA, [hA, hB])

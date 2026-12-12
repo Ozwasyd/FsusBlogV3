@@ -18,6 +18,12 @@ Emits web/contracts/wasm-accel.generated.ts containing an embedded, verified Was
   - fspk_accumulate_df(shard_ptr, shard_len, hashes_ptr, hash_count,
                        out_dfs_ptr, out_total_len_ptr) -> i32
       (Pass-1 FSPK v4 doc-length summation + batched binary-search DF accumulator)
+  - fspk_ascii_prefix(padded_ptr, len, first, second_or_zero) -> i32
+      (Metadata prefix count, or -1 for non-ASCII input)
+  - fspk_ascii_prefix_table(padded_ptr, len, first_ptr, pairs_ptr, count, out_ptr) -> i32
+      (Up to 64 metadata prefix counts in one pass, 0 on success or -1 for fallback)
+  - fspk_mixed_prefix and fspk_mixed_prefix_table
+      (Same signatures as the ASCII entries, with an internal check for non-ASCII separators)
 
 Linear memory map (initial 2 pages = 128 KiB, growable via memory.grow):
   0x0000..0x0FFF (4096 B) : Slice-by-8 CRC-16/MODBUS lookup table (8 * 256 u16 LE)
@@ -29,7 +35,12 @@ Linear memory map (initial 2 pages = 128 KiB, growable via memory.grow):
   0x1380..0x138F (  16 B) : Decimal ASCII reverse buffer for nonce formatting
   0x1400..0x141F (  32 B) : SHA-256 digest state H[0..7] (u32 LE)
   0x1420..0x143F (  32 B) : FSPK v4 quantized TF lookup table (18 u8 entries)
-  0x2000..                : General input/output payload buffer (DATA_OFFSET = 8192)
+  0x1480..0x1B9F          : SHA-256 SIMD scratch
+  0x1BA0..0x1F9F (1024 B) : Small hash input
+  0x2000..0x280F (2064 B) : One padded FSPK metadata field
+  0x2810..0x2DB2 (1443 B) : FSPK prefix first[37] i16 LE, pairs[1369] u8
+  0x2E00..0x2FFF ( 512 B) : FSPK prefix output and per-field counters
+  0x3000..                : General input/output payload buffer (DATA_OFFSET = 12288)
 """
 from __future__ import annotations
 
@@ -64,7 +75,7 @@ SHA256_BLK_ADDR = 0x1300
 POW_DIGITS_ADDR = 0x1380
 SHA256_H_ADDR = 0x1400
 FSPK_TF_ADDR = 0x1420
-# 16-byte aligned Wasm SIMD128 4-way & 8-way SHA-256 PoW scratch buffers (0x1480..0x1B9F, before DATA_OFFSET=0x2000)
+# 16-byte aligned Wasm SIMD128 4-way & 8-way SHA-256 PoW scratch buffers (0x1480..0x1B9F, before PREFIX_OFFSET=0x2000)
 SHA256_H4_ADDR = 0x1480        # 8 * 16 B = 128 B (Chain A H[0..7] across lanes 0..3)
 SHA256_W4_BLK0_ADDR = 0x1500   # 16 * 16 B = 256 B (Chain A block 0 BE words across lanes 0..3)
 SHA256_W4_BLK1_ADDR = 0x1600   # 16 * 16 B = 256 B (Chain A block 1 BE words; contiguous with BLK0!)
@@ -75,7 +86,8 @@ SHA256_W4B_BLK1_ADDR = 0x1A80  # 16 * 16 B = 256 B (Chain B block 1 BE words; co
 SHA256_MID_ADDR = 0x1B80       # 8 * 4 B = 32 B (Saved block-0 midstate for scalar check helper)
 SMALL_SCRATCH_OFFSET = 0x1BA0  # 1024 B (Disjoint small-input scratch for crc16/fnv1a/murmur3/sha256)
 SMALL_SCRATCH_CAP = 1024
-DATA_OFFSET = 0x2000
+PREFIX_OFFSET = 0x2000
+DATA_OFFSET = 0x3000
 
 FSPK_TF_TABLE = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 30, 50, 100, 140])
 
@@ -191,6 +203,9 @@ class WasmFunc:
     def drop(self) -> None:
         self.op(0x1A)
 
+    def select(self) -> None:
+        self.op(0x1B)
+
     def get(self, idx: int) -> None:
         self.op(0x20)
         self.raw(uleb(idx))
@@ -268,6 +283,8 @@ class WasmFunc:
     def i32_ge_s(self) -> None: self.op(0x4E)
     def i32_ge_u(self) -> None: self.op(0x4F)
     def i32_clz(self) -> None: self.op(0x67)
+    def i32_ctz(self) -> None: self.op(0x68)
+    def i32_popcnt(self) -> None: self.op(0x69)
     def i32_add(self) -> None: self.op(0x6A)
     def i32_sub(self) -> None: self.op(0x6B)
     def i32_mul(self) -> None: self.op(0x6C)
@@ -316,6 +333,11 @@ class WasmFunc:
         self.raw(struct.pack("<4I", a & 0xFFFFFFFF, b & 0xFFFFFFFF, c & 0xFFFFFFFF, d & 0xFFFFFFFF))
 
     def i32x4_splat(self) -> None: self.simd_op(0x11)
+    def i8x16_splat(self) -> None: self.simd_op(0x0F)
+    def i8x16_eq(self) -> None: self.simd_op(0x23)
+    def i8x16_lt_u(self) -> None: self.simd_op(0x26)
+    def i8x16_bitmask(self) -> None: self.simd_op(0x64)
+    def i8x16_sub(self) -> None: self.simd_op(0x71)
     def i32x4_extract_lane(self, lane: int) -> None:
         self.simd_op(0x1B)
         self.op(lane)
@@ -3016,6 +3038,243 @@ def build_fn_fspk_accumulate_df(bsearch_idx: int) -> WasmFunc:
     return f
 
 
+def emit_fspk_word_masks(f: WasmFunc, raw: int, lower: int, upper: int, digit: int, word: int, boundary: int) -> None:
+    def classify(start: str, size: int, dest: int) -> None:
+        f.get(raw); f.i32_const(ord(start)); f.i8x16_splat(); f.i8x16_sub()
+        f.i32_const(size); f.i8x16_splat(); f.i8x16_lt_u(); f.i8x16_bitmask(); f.set(dest)
+
+    def previous(mask: int) -> None:
+        f.get(mask); f.i32_const(1); f.i32_shl()
+
+    classify('a', 26, lower)
+    classify('A', 26, upper)
+    classify('0', 10, digit)
+    f.get(upper); f.get(lower); f.i32_or(); f.get(digit); f.i32_or(); f.set(word)
+
+    # Subword transitions: digit change, lower-to-upper, or the last capital before lowercase.
+    f.get(digit); previous(digit); f.i32_xor()
+    previous(lower); previous(upper); f.get(lower); f.i32_const(1); f.i32_shr_u(); f.i32_and()
+    f.i32_or(); f.get(upper); f.i32_and(); f.i32_or(); f.set(boundary)
+
+
+def build_fn_fspk_separator_subset() -> WasmFunc:
+    """Accept only ASCII and a narrow set of UTF-8 triples that remain separators after NFKC.
+
+    Read 14 bytes per iteration with two lookahead lanes. All fields have the same
+    leading zero and 15 trailing zeroes as the prefix kernels.
+    """
+    f = WasmFunc([I32, I32], [I32])
+    ptr, length = range(2)
+    raw = f.alloc_local(V128)
+    end, high, lead, cont, carry, expected, rare = (f.alloc_local(I32) for _ in range(7))
+
+    def reject_if() -> None:
+        f.if_(); f.i32_const(0); f.ret(); f.end()
+
+    def mask(lo: int, hi: int) -> None:
+        f.get(raw); f.i32_const(lo); f.i8x16_splat()
+        if lo == hi:
+            f.i8x16_eq()
+        else:
+            f.i8x16_sub(); f.i32_const(hi - lo + 1); f.i8x16_splat(); f.i8x16_lt_u()
+        f.i8x16_bitmask()
+
+    def triple(first: int, second: int, *last: tuple[int, int]) -> None:
+        mask(first, first); mask(second, second); f.i32_const(1); f.i32_shr_u(); f.i32_and()
+        for i, (lo, hi) in enumerate(last):
+            mask(lo, hi)
+            if i:
+                f.i32_or()
+        f.i32_const(2); f.i32_shr_u(); f.i32_and()
+
+    f.get(length); f.i32_const(2048); f.i32_gt_u(); reject_if()
+    f.get(ptr); f.get(length); f.i32_add(); f.set(end)
+    f.block(); f.loop()
+    f.get(ptr); f.get(end); f.i32_ge_u(); f.br_if(1)
+    f.get(ptr); f.v128_load(offset=1, align=0); f.tee(raw); f.i8x16_bitmask()
+    f.i32_const(0x3fff); f.i32_and(); f.tee(high); f.get(carry); f.i32_or(); f.if_()
+
+    # Continuations must be exactly the two lanes after every lead, including
+    # obligations from the preceding block. A final nonzero carry is truncation.
+    mask(0x80, 0xbf); f.i32_const(0x3fff); f.i32_and(); f.tee(cont); f.get(high); f.i32_xor(); f.set(lead)
+    f.get(lead); f.i32_const(1); f.i32_shl(); f.get(lead); f.i32_const(2); f.i32_shl(); f.i32_or()
+    f.get(carry); f.i32_or(); f.tee(expected); f.i32_const(0x3fff); f.i32_and(); f.get(cont); f.i32_ne(); reject_if()
+    f.get(expected); f.i32_const(14); f.i32_shr_u(); f.set(carry)
+
+    # U+4E00..U+9FFF is E4 B8..BF xx or E5..E9 xx xx.
+    f.get(lead); mask(0xe5, 0xe9); mask(0xe4, 0xe4); mask(0xb8, 0xbf)
+    f.i32_const(1); f.i32_shr_u(); f.i32_and(); f.i32_or()
+    f.i32_const(-1); f.i32_xor(); f.i32_and(); f.tee(rare); f.if_()
+    # U+3000..U+3002 and fullwidth ASCII punctuation only. Fullwidth digits
+    # and letters must fall back to the host's strict decoder and NFKC path.
+    triple(0xe3, 0x80, (0x80, 0x82))
+    triple(0xef, 0xbc, (0x81, 0x8f), (0x9a, 0xa0), (0xbb, 0xbf)); f.i32_or()
+    triple(0xef, 0xbd, (0x80, 0x80), (0x9b, 0x9e)); f.i32_or()
+    f.i32_const(-1); f.i32_xor(); f.get(rare); f.i32_and(); reject_if()
+    f.end(); f.end()
+    f.get(ptr); f.i32_const(14); f.i32_add(); f.set(ptr)
+    f.br(0); f.end(); f.end()
+    f.get(carry); f.i32_eqz()
+    return f
+
+
+def build_fn_fspk_prefix_entry(arity: int, kernel: int, verify: int | None = None) -> WasmFunc:
+    """Only a successful internal check can disable the core's high-byte rejection."""
+    f = WasmFunc([I32] * arity, [I32])
+    if verify is not None:
+        f.get(0); f.get(1); f.call(verify); f.i32_eqz()
+        f.if_(); f.i32_const(-1); f.ret(); f.end()
+    for i in range(arity):
+        f.get(i)
+    f.i32_const(-1 if verify is None else 0); f.call(kernel)
+    return f
+
+
+def build_fn_fspk_ascii_prefix() -> WasmFunc:
+    """Count words matching a 1-2 byte lowercase ASCII prefix. Input has 1 leading and 15 trailing zeroes."""
+    f = WasmFunc([I32] * 5, [I32])
+    ptr, length, first, second, reject_high = range(5)
+    raw, folded, p0, p1 = (f.alloc_local(V128) for _ in range(4))
+    end, width, lower, upper, digit, word, boundary, hits, carry, total, summed = (f.alloc_local(I32) for _ in range(11))
+
+    def match(prefix_lane: int) -> None:
+        f.get(folded); f.get(prefix_lane); f.i8x16_eq(); f.i8x16_bitmask()
+
+    def current_block(mask: int) -> None:
+        f.get(mask); f.i32_const(1); f.i32_shr_u(); f.i32_const(0xfff); f.i32_and(); f.set(mask)
+
+    f.get(length); f.i32_const(2048); f.i32_gt_u()
+    f.if_(); f.i32_const(-1); f.ret(); f.end()
+    f.get(ptr); f.get(length); f.i32_add(); f.set(end)
+    f.get(first); f.i8x16_splat(); f.set(p0)
+    f.get(second); f.i8x16_splat(); f.set(p1)
+    f.i32_const(2); f.get(second); f.i32_eqz(); f.i32_sub(); f.set(width)
+    f.block(); f.loop()
+    f.get(ptr); f.get(end); f.i32_ge_u(); f.br_if(1)
+    # Twelve start positions with one byte of history and three of lookahead.
+    f.get(ptr); f.v128_load(align=0); f.tee(raw); f.i8x16_bitmask()
+    f.get(reject_high); f.i32_and()
+    f.if_(); f.i32_const(-1); f.ret(); f.end()
+    f.get(raw); f.i32_const(32); f.i8x16_splat(); f.v128_or(); f.set(folded)
+    match(p0); f.set(hits)
+    f.get(second); f.if_()
+    f.get(hits); match(p1); f.i32_const(1); f.i32_shr_u(); f.i32_and(); f.set(hits)
+    f.end()
+    # An empty block needs only the high-bit check unless a preceding word is still live.
+    f.get(hits); f.i32_const(0x1ffe); f.i32_and(); f.get(carry); f.i32_or(); f.if_()
+    emit_fspk_word_masks(f, raw, lower, upper, digit, word, boundary)
+    # Explicit word masks exclude ASCII controls that OR 32 maps to digits.
+    f.get(hits); f.get(word); f.i32_and()
+    f.get(word); f.i32_const(1); f.i32_shr_u(); f.i32_and()
+    # Every prefix needs one more word character. Interior matches must remain
+    # in their subword through that character. Word starts can cross boundaries.
+    f.get(word); f.get(width); f.i32_shr_u(); f.i32_and()
+    f.get(word); f.i32_const(1); f.i32_shl(); f.i32_const(-1); f.i32_xor()
+    f.get(boundary); f.i32_const(1); f.i32_shr_u()
+    f.get(boundary); f.get(width); f.i32_shr_u(); f.i32_or(); f.i32_const(-1); f.i32_xor()
+    f.get(boundary); f.i32_and(); f.i32_or(); f.i32_and(); f.set(hits)
+
+    # Hits are a subset of word bits. Adding them sets a carry at each hit,
+    # propagates it through the word, and clears it at a separator. A hit bit
+    # with zero sum bit had no incoming carry, so it is the first in that word.
+    current_block(word); current_block(hits)
+    f.get(word); f.get(hits); f.i32_add(); f.get(carry); f.i32_add(); f.tee(summed)
+    f.i32_const(12); f.i32_shr_u(); f.set(carry)
+    f.get(total); f.get(hits); f.get(summed); f.i32_const(-1); f.i32_xor()
+    f.i32_and(); f.i32_popcnt(); f.i32_add(); f.set(total)
+    f.end()
+    f.get(ptr); f.i32_const(12); f.i32_add(); f.set(ptr)
+    f.br(0); f.end(); f.end()
+    f.get(total)
+    return f
+
+
+def build_fn_fspk_ascii_prefix_table() -> WasmFunc:
+    """Same padding as fspk_ascii_prefix. Disjoint first[37] i16, pairs[37*37] u8 and 512 B output.
+
+    Tables use 1-based IDs or zero for absent. A first entry of -1 permits pairs only.
+    The output contains count u32 values followed by private scratch at byte offset 256.
+    """
+    f = WasmFunc([I32] * 7, [I32])
+    ptr, length, first, pairs, count, out, reject_high = range(7)
+    raw = f.alloc_local(V128)
+    end, size, lower, upper, digit, word, boundary, head, pending, longer = (f.alloc_local(I32) for _ in range(10))
+    separators, base, lane, bit, at, code, idx, stamp, addr, old = (f.alloc_local(I32) for _ in range(10))
+
+    def reject_if() -> None:
+        f.if_(); f.i32_const(-1); f.ret(); f.end()
+
+    def prefix_code(offset: int) -> None:
+        # Both lanes are known word characters. Digits map to 1..10 and letters to 11..36.
+        f.get(at); f.i32_load8_u(offset); f.i32_const(32); f.i32_or()
+        f.i32_const(ord('0') - 1); f.i32_const(ord('a') - 11)
+        f.get(digit); f.get(bit)
+        if offset:
+            f.i32_const(1); f.i32_shl()
+        f.i32_and(); f.select(); f.i32_sub()
+
+    def record_hit() -> None:
+        # Scratch packs a 16-bit word stamp above a 16-bit count. Both fit for <=2048 bytes.
+        f.get(idx); f.get(count); f.i32_gt_u(); reject_if()
+        f.get(out); f.get(idx); f.i32_const(2); f.i32_shl(); f.i32_add(); f.tee(addr)
+        f.i32_load(offset=256 - 4); f.tee(old); f.i32_const(16); f.i32_shr_u(); f.get(stamp); f.i32_ne(); f.if_()
+        f.get(addr); f.get(stamp); f.i32_const(16); f.i32_shl()
+        f.get(old); f.i32_const(0xffff); f.i32_and(); f.i32_const(1); f.i32_add(); f.i32_or()
+        f.i32_store(offset=256 - 4); f.end()
+
+    f.get(length); f.i32_const(2048); f.i32_gt_u(); reject_if()
+    f.get(count); f.i32_const(1); f.i32_sub(); f.i32_const(64); f.i32_ge_u(); reject_if()
+    f.get(out); f.i32_const(256); f.i32_add(); f.i32_const(0)
+    f.get(count); f.i32_const(2); f.i32_shl(); f.tee(size); f.memory_fill()
+    f.get(ptr); f.get(length); f.i32_add(); f.set(end)
+    f.i32_const(1); f.set(base)
+    f.block(); f.loop()
+    f.get(ptr); f.get(end); f.i32_ge_u(); f.br_if(1)
+    f.get(ptr); f.v128_load(align=0); f.tee(raw); f.i8x16_bitmask(); f.get(reject_high); f.i32_and(); reject_if()
+    emit_fspk_word_masks(f, raw, lower, upper, digit, word, boundary)
+
+    # For starts in lanes 1..12, require one more word byte and no intervening
+    # subword transition, unless starting at the beginning of a full word.
+    f.get(word); f.i32_const(1); f.i32_shl(); f.i32_const(-1); f.i32_xor(); f.tee(head)
+    f.get(boundary); f.get(boundary); f.i32_const(1); f.i32_shr_u(); f.i32_const(-1); f.i32_xor()
+    f.i32_and(); f.i32_or(); f.get(word); f.i32_and()
+    f.get(word); f.i32_const(1); f.i32_shr_u(); f.i32_and(); f.i32_const(0x1ffe); f.i32_and(); f.set(pending)
+    # Two-letter starts are a subset. Check the second lookahead as well.
+    f.get(head); f.get(boundary); f.i32_const(2); f.i32_shr_u(); f.i32_const(-1); f.i32_xor(); f.i32_or()
+    f.get(word); f.i32_const(2); f.i32_shr_u(); f.i32_and(); f.set(longer)
+    f.get(word); f.i32_const(-1); f.i32_xor(); f.i32_const(0x1ffe); f.i32_and(); f.set(separators)
+
+    f.get(pending); f.if_(); f.loop()
+    f.get(ptr); f.get(pending); f.i32_ctz(); f.tee(lane); f.i32_add(); f.set(at)
+    f.i32_const(1); f.get(lane); f.i32_shl(); f.set(bit)
+    f.get(first); prefix_code(0); f.tee(code); f.i32_const(1); f.i32_shl(); f.i32_add()
+    f.i32_load16_u(); f.tee(idx); f.if_()
+    # A word's stamp is one plus the number of preceding separators, even across blocks.
+    f.get(base); f.get(separators); f.get(bit); f.i32_const(1); f.i32_sub()
+    f.i32_and(); f.i32_popcnt(); f.i32_add(); f.set(stamp)
+    f.get(idx); f.i32_const(0xffff); f.i32_ne(); f.if_()
+    record_hit()
+    f.end()
+    f.get(longer); f.get(bit); f.i32_and(); f.if_()
+    f.get(pairs); f.get(code); f.i32_const(37); f.i32_mul(); f.i32_add(); prefix_code(1); f.i32_add()
+    f.i32_load8_u(); f.tee(idx); f.if_()
+    record_hit()
+    f.end(); f.end(); f.end()
+    f.get(pending); f.get(pending); f.i32_const(1); f.i32_sub(); f.i32_and(); f.tee(pending); f.br_if(0)
+    f.end(); f.end()
+    f.get(base); f.get(separators); f.i32_popcnt(); f.i32_add(); f.set(base)
+    f.get(ptr); f.i32_const(12); f.i32_add(); f.set(ptr)
+    f.br(0); f.end(); f.end()
+
+    # Publish only after accepting the entire field.
+    f.loop()
+    f.get(size); f.i32_const(4); f.i32_sub(); f.tee(size); f.get(out); f.i32_add(); f.tee(addr)
+    f.get(addr); f.i32_load16_u(offset=256); f.i32_store()
+    f.get(size); f.br_if(0); f.end()
+    f.i32_const(0)
+    return f
+
+
 def assemble_wasm_module() -> bytes:
     # Function indices:
     #   0: sha256_compress (internal)
@@ -3032,6 +3291,10 @@ def assemble_wasm_module() -> bytes:
     #  11: sha256_compress_x8 (internal, Wasm SIMD128 8-way 2x v128 interleaved)
     #  12: sha256_pow_check_one (internal, scalar single-nonce verifier)
     #  13: sha256_precompute_intra (internal, scalar intra-block midstate precomputer)
+    #  14: fspk_prefix core (internal)
+    #  15: fspk_prefix_table core (internal)
+    #  16: fspk_separator_subset (internal)
+    #  17..20: ASCII and checked mixed-field prefix entry points
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
@@ -3047,6 +3310,13 @@ def assemble_wasm_module() -> bytes:
         (None, build_fn_sha256_compress_x8()),
         (None, build_fn_sha256_pow_check_one(0)),
         (None, build_fn_sha256_precompute_intra()),
+        (None, build_fn_fspk_ascii_prefix()),
+        (None, build_fn_fspk_ascii_prefix_table()),
+        (None, build_fn_fspk_separator_subset()),
+        ("fspk_ascii_prefix", build_fn_fspk_prefix_entry(4, 14)),
+        ("fspk_ascii_prefix_table", build_fn_fspk_prefix_entry(6, 15)),
+        ("fspk_mixed_prefix", build_fn_fspk_prefix_entry(4, 14, 16)),
+        ("fspk_mixed_prefix_table", build_fn_fspk_prefix_entry(6, 15, 16)),
     ]
 
     crc_bytes = build_crc16_table_bytes()
@@ -3120,6 +3390,7 @@ def render_ts(wasm: bytes, *, crc_only: bool = False) -> str:
         "// Generated by tools/generate_web_wasm.py. DO NOT EDIT.\n"
         f"// WebAssembly SIMD128 module: {len(wasm)} bytes, sha256={digest}\n"
         "\n"
+        f"export const WASM_ACCEL_PREFIX_OFFSET = {PREFIX_OFFSET};\n"
         f"export const WASM_ACCEL_DATA_OFFSET = {DATA_OFFSET};\n"
         f"export const WASM_ACCEL_SMALL_SCRATCH_OFFSET = {SMALL_SCRATCH_OFFSET};\n"
         f"export const WASM_ACCEL_SMALL_SCRATCH_CAP = {SMALL_SCRATCH_CAP};\n"

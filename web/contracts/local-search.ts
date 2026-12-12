@@ -5,7 +5,7 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
 import lexicon from '../../contracts/search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
-import { fspkScorePageWasm, withFspkScorePageWasm } from './wasm-accel.ts';
+import { fspkScorePageWasm, prepareFspkPrefixesWasm, withFspkScorePageWasm } from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -119,9 +119,13 @@ function coordinates(bytes: ByteView, offset: number) {
   return { revision, revisionNo, publication, publicationNo };
 }
 
-function text(bytes: ByteView, start: number, offset: number, length: number, end: number, limit: number) {
+function textBytes(bytes: ByteView, start: number, offset: number, length: number, end: number, limit: number) {
   requireWire(length <= limit && start + offset + length <= end, 'string slice');
-  return decodeUtf8(bytes.sub(start + offset, start + offset + length));
+  return bytes.sub(start + offset, start + offset + length);
+}
+
+function text(bytes: ByteView, start: number, offset: number, length: number, end: number, limit: number) {
+  return decodeUtf8(textBytes(bytes, start, offset, length, end, limit));
 }
 
 function isAsciiString(value: string): boolean {
@@ -1451,12 +1455,17 @@ function shortPrefixWeights(
     if (prefixes[i].length < minPrefixLen) minPrefixLen = prefixes[i].length;
   }
 
+  const countPrefixes = prepareFspkPrefixesWasm(prefixes);
+  function addField(bytes: Uint8Array, hits: Uint32Array) {
+    if (bytes.length >= 24 && countPrefixes?.(bytes, hits)) return;
+    addAsciiPrefixMatchesMulti(decodeUtf8(bytes), prefixes, hits, minPrefixLen);
+  }
+
   function addDictionaryHits(at: number) {
     let counts = dictionaryCounts.get(at);
     if (!counts) {
-      const name = text(b, stringAt, b.u32(at + 4), b.u16(at + 8), postingAt, Limit.TaxonomyNameBytes);
       counts = new Uint32Array(pCount);
-      addAsciiPrefixMatchesMulti(name, prefixes, counts, minPrefixLen);
+      addField(textBytes(b, stringAt, b.u32(at + 4), b.u16(at + 8), postingAt, Limit.TaxonomyNameBytes), counts);
       dictionaryCounts.set(at, counts);
     }
     for (let i = 0; i < pCount; i++) metaHits[i] += counts[i];
@@ -1464,12 +1473,10 @@ function shortPrefixWeights(
 
   for (let row = 0; row < docCount; row++) {
     const at = docAt + row * L.SearchDocumentRecordSize;
-    const title = text(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes);
-    const summary = text(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
     titleHits.fill(0);
     metaHits.fill(0);
-    addAsciiPrefixMatchesMulti(title, prefixes, titleHits, minPrefixLen);
-    addAsciiPrefixMatchesMulti(summary, prefixes, metaHits, minPrefixLen);
+    addField(textBytes(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes), titleHits);
+    addField(textBytes(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048), metaHits);
 
     const category = b.u16(at + 4);
     if (category !== 65535) {
