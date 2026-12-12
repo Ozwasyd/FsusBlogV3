@@ -507,7 +507,7 @@ export type ValidatedCorpusPage = Readonly<{
   lastArticleId: number;
 }>;
 
-/** Zero-allocation canonical FSPK v4 shard validation enforcing every wire invariant on cold admission. */
+/** Validate a complete FSPK v4 shard before publishing any document IDs. */
 export function validateCorpusPage(
   payload: Uint8Array,
   seenIds?: Set<number>,
@@ -593,17 +593,26 @@ export function validateCorpusPage(
     }
     requireWire(consumedReferences === referenceCount, 'shard tag references');
 
+    // IDs are now strictly increasing. Map nearby IDs to row + 1 (zero means
+    // absent), limiting the table to 4 KiB even for a page with large ID gaps.
+    const firstId = docCount ? docIds[0] : 0;
+    const span = lastId - firstId + 1;
+    const rows = span <= 2048 && termCount > 0 ? new Uint16Array(span) : undefined;
+    if (rows) {
+      for (let i = 0; i < docCount; i++) rows[docIds[i] - firstId] = i + 1;
+    }
+    const view = b.view;
     let priorHash = -1;
     let consumed = postingAt;
     for (let i = 0; i < termCount; i++) {
       const at = termAt + i * L.SearchTermRecordSize;
-      const hash = b.u32(at);
-      const idf = b.f32(at + 4);
-      const offset = postingAt + b.u32(at + 8);
-      const length = b.u32(at + 12);
-      const positionFlag = b.u32(at + 16);
+      const hash = view.getUint32(at, true);
+      const idf = view.getFloat32(at + 4, true);
+      const offset = postingAt + view.getUint32(at + 8, true);
+      const length = view.getUint32(at + 12, true);
+      const positionFlag = view.getUint32(at + 16, true);
       requireWire(hash > priorHash && Number.isFinite(idf) && idf > 0 && offset === consumed &&
-        length > 0 && offset + length <= end && positionFlag <= 1 && b.u32(at + 20) === 0, 'term metadata');
+        length > 0 && offset + length <= end && positionFlag <= 1 && view.getUint32(at + 20, true) === 0, 'term metadata');
       const termEnd = offset + length;
       const hasPosFlag = positionFlag === 1;
       const read = new PostingReader(b, offset, termEnd);
@@ -615,14 +624,22 @@ export function validateCorpusPage(
       for (let d = 0; d < count; d++) {
         const delta = read.vint();
         id += delta;
-        const row = delta > 0 ? findSortedU32(docIds, id, rowHint) : -1;
+        const row = rows ? (rows[id - firstId] ?? 0) - 1 : findSortedU32(docIds, id, rowHint);
         requireWire(delta > 0 && row >= 0 && read.offset + 3 < termEnd, 'posting document ID');
         rowHint = row + 1;
         const docLen = docLengths[row];
-        const title = tf[b.u8(read.offset++)];
-        const meta = tf[b.u8(read.offset++)];
-        const body = tf[b.u8(read.offset++)];
+        // The preceding length check covers three frequency buckets and the
+        // first position-count byte. Only a literal zero can skip the varint.
+        const flags = view.getUint32(read.offset, true);
+        const title = tf[flags & 255];
+        const meta = tf[(flags >>> 8) & 255];
+        const body = tf[(flags >>> 16) & 255];
         requireWire(title !== undefined && meta !== undefined && body !== undefined && title + meta + body > 0, 'term frequency');
+        read.offset += 3;
+        if ((flags >>> 24) === 0) {
+          read.offset++;
+          continue;
+        }
         const positions = read.vint();
         requireWire((hasPosFlag || positions === 0) && positions <= docLen * maxWord &&
           positions * 3 <= termEnd - read.offset, 'posting position count');
@@ -658,7 +675,7 @@ export function validateCorpusPage(
     }
     return {
       docCount,
-      firstArticleId: docCount > 0 ? docIds[0] : 0,
+      firstArticleId: firstId,
       lastArticleId: lastId,
     };
   } catch (error) {
@@ -1319,14 +1336,21 @@ function collectPlanHashes(plan: SearchQueryPlan): { hashes: number[]; shortPref
   return result;
 }
 
+type PrefixWeights = Float64Array<ArrayBuffer> | Uint16Array<ArrayBuffer>;
+// Titles are limited to 256 bytes. Summaries and taxonomy names share the larger field.
+const prefixMetaBits = 10;
+const prefixMetaMask = (1 << prefixMetaBits) - 1;
+const prefixOverflow = 0xffff;
+const prefixWeight = (title: number, meta: number) => title * (4.5 * 0.5) + meta * (2.2 * 0.25);
+
 export function allocateSinglePrefixWeights(
   plan: SearchQueryPlan,
   documentCount: number,
   remainingBytes: number,
-): Float64Array<ArrayBuffer> | undefined {
-  if (documentCount === 0 || documentCount * Float64Array.BYTES_PER_ELEMENT > remainingBytes ||
+): Uint16Array<ArrayBuffer> | undefined {
+  if (documentCount === 0 || documentCount * Uint16Array.BYTES_PER_ELEMENT > remainingBytes ||
     collectPlanHashes(plan).shortPrefixes.length !== 1) return undefined;
-  return new Float64Array(documentCount);
+  return new Uint16Array(documentCount);
 }
 
 // Corpus admission has already validated the full document. Prefix scoring only needs its metadata text.
@@ -1334,13 +1358,14 @@ function shortPrefixWeights(
   b: ByteView,
   header: ReturnType<typeof readShardHeader>,
   prefixes: readonly string[],
-  output?: Float64Array<ArrayBuffer>,
-): Float64Array<ArrayBuffer> {
+  output?: PrefixWeights,
+): PrefixWeights {
   const { docCount, categoryCount, tagCount, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt } = header;
   const pCount = prefixes.length;
   const length = pCount * docCount;
   if (output) requireWire(output.length === length, 'short prefix weight count');
   const weights = output ?? new Float64Array(length);
+  const pack = weights instanceof Uint16Array;
   const dictionaryCounts = new Map<number, Uint32Array>();
   const titleHits = new Uint32Array(pCount);
   const metaHits = new Uint32Array(pCount);
@@ -1383,10 +1408,75 @@ function shortPrefixWeights(
     }
 
     for (let i = 0; i < pCount; i++) {
-      weights[i * docCount + row] = titleHits[i] * (4.5 * 0.5) + metaHits[i] * (2.2 * 0.25);
+      // Preserve integer counts for the exact same Float64 arithmetic in Pass 2.
+      const t = titleHits[i], m = metaHits[i];
+      weights[i * docCount + row] = pack
+        ? (t >= 64 || m > prefixMetaMask ? prefixOverflow : (t << prefixMetaBits) | m)
+        : prefixWeight(t, m);
     }
   }
   return weights;
+}
+
+/** Exact statistics for an already verified page whose full bytes do not fit in the cache. */
+export type PageFrequencies = Readonly<{
+  hashes: Uint32Array;
+  counts: Uint8Array;
+  documents: number;
+  totalLength: number;
+}>;
+
+const frequencyEntryBytes = Uint32Array.BYTES_PER_ELEMENT + Uint8Array.BYTES_PER_ELEMENT;
+
+function sumDocumentLengths(b: ByteView, docAt: number, count: number): number {
+  let total = 0;
+  for (let row = 0; row < count; row++) total += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+  return total;
+}
+
+export function pageFrequencyBytes(payload: Uint8Array): number {
+  return readShardHeader(openBytes(payload.subarray(L.SearchPackagePayloadOffset))).termCount * frequencyEntryBytes;
+}
+
+export function summarizeAdmittedPage(payload: Uint8Array, budget: number): PageFrequencies | undefined {
+  const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
+  const { termCount, docCount, termAt, docAt, postingAt } = readShardHeader(b);
+  const size = termCount * frequencyEntryBytes;
+  if (size > budget || docCount > 255) return undefined;
+  const data = new ArrayBuffer(size);
+  const hashes = new Uint32Array(data, 0, termCount);
+  const counts = new Uint8Array(data, hashes.byteLength, termCount);
+  // FSPK validation guarantees strictly increasing hashes and a count in [1, docCount].
+  const view = b.view;
+  for (let i = 0; i < termCount; i++) {
+    const at = termAt + i * L.SearchTermRecordSize;
+    hashes[i] = view.getUint32(at, true);
+    const start = postingAt + view.getUint32(at + 8, true);
+    const end = start + view.getUint32(at + 12, true);
+    const lead = b.u8(start);
+    counts[i] = lead < 128 && start < end ? lead : new PostingReader(b, start, end).vint();
+  }
+  const totalLength = sumDocumentLengths(b, docAt, docCount);
+  return { hashes, counts, documents: docCount, totalLength };
+}
+
+export function accumulatePageFrequencies(
+  page: PageFrequencies, plan: SearchQueryPlan, stats: GlobalCorpusStats,
+): boolean | undefined {
+  const { hashes, shortPrefixes } = collectPlanHashes(plan);
+  if (shortPrefixes.length) return undefined; // Prefixes also match unindexed metadata.
+  stats.totalDocs += page.documents;
+  stats.totalDocLength += page.totalLength;
+  let matches = false;
+  let low = 0;
+  for (const hash of hashes) {
+    const i = findSortedU32(page.hashes, hash, low);
+    if (i < 0) continue;
+    low = i + 1;
+    matches = true;
+    stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + page.counts[i]);
+  }
+  return matches;
 }
 
 /**
@@ -1397,7 +1487,7 @@ export function accumulateGlobalCorpusStats(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
-  prefixWeights?: Float64Array<ArrayBuffer>,
+  prefixWeights?: PrefixWeights,
 ): boolean {
   // Zero-copy JS ByteView scan directly on shardBytes: avoids copying every multi-MB shard into Wasm
   // linear memory in Pass 1 (only ~docCount u32 reads + ~hashes.length binary searches = ~2 us vs ~1 ms memcpy!).
@@ -1408,11 +1498,7 @@ export function accumulateGlobalCorpusStats(
   const { termCount, docCount, termAt, docAt, postingAt } = header;
   if (docCount === 0) return false;
   stats.totalDocs += docCount;
-  let pageDocLength = 0;
-  for (let row = 0; row < docCount; row++) {
-    pageDocLength += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
-  }
-  stats.totalDocLength += pageDocLength;
+  stats.totalDocLength += sumDocumentLengths(b, docAt, docCount);
   let hasRows = false;
   for (let i = 0; i < hashes.length; i++) {
     const hash = hashes[i];
@@ -1685,7 +1771,7 @@ export function scoreAdmittedCorpusPageGlobal(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
-  prefixWeights?: Float64Array<ArrayBuffer>,
+  prefixWeights?: PrefixWeights,
 ): AdmittedHit[] {
   if (plan.isEmpty || plan.isOverlongExactIdentifier || stats.totalDocs === 0) return [];
   const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
@@ -1768,8 +1854,11 @@ export function scoreAdmittedCorpusPageGlobal(
     }
   }
 
-  const shortPrefixWeightsByPrefix = new Map<string, Float64Array>();
+  const shortPrefixWeightsByPrefix = new Map<string, PrefixWeights>();
   if (shortPrefixes.length > 0) {
+    // The sentinel (including the pair 63, 1023) is a positive hit for DF.
+    // Recompute the page for scoring instead of rounding or saturating any count.
+    if (prefixWeights instanceof Uint16Array && prefixWeights.includes(prefixOverflow)) prefixWeights = undefined;
     const allWeights = prefixWeights ?? shortPrefixWeights(b, header, shortPrefixes);
     for (let i = 0; i < shortPrefixes.length; i++) {
       const weights = allWeights.subarray(i * docCount, (i + 1) * docCount);
@@ -1898,7 +1987,8 @@ export function scoreAdmittedCorpusPageGlobal(
           const w = cc.shortWeights[row] ?? 0;
           if (w > 0) {
             matched = true;
-            weightedTf = w;
+            weightedTf = cc.shortWeights instanceof Uint16Array
+              ? prefixWeight(w >>> prefixMetaBits, w & prefixMetaMask) : w;
             usedShortPrefixOnly = true;
           }
         }
