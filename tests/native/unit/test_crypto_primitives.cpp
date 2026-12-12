@@ -79,7 +79,65 @@ void test_p256_rfc6979_vectors() {
     std::cout << "  [PASS] RFC 6979 deterministic P-256 key and signature vectors\n";
 }
 
+void test_aes_counter_batches() {
+    // NIST SP 800-38A F.1.1 and F.1.5. Exercise every in-place prefix.
+    const auto plain = from_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+                                "30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710").value();
+    const auto k128 = from_hex("2b7e151628aed2a6abf7158809cf4f3c").value();
+    const auto k256 = from_hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4").value();
+    const auto e128 = from_hex("3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf"
+                               "43b1cd7f598ece23881b00e3ed0306887b0c785e27e8ad3f8223207104725dd4").value();
+    const auto e256 = from_hex("f3eed1bdb5d2a03c064b5a7e3db181f8591ccb10d410ed26dc5ba74a31362870"
+                               "b6ed21b99ca6f4f9f153e7b1beafed1d23304b7a39f9f3ff067d8d8f9e24ecc7").value();
+    require(k128.size() == 16 && k256.size() == 32 && plain.size() == 64 &&
+            e128.size() == 64 && e256.size() == 64, "AES batch fixture lengths");
+    crypto::AesGcmContext ctx;
+    for (bool wide : {false, true}) {
+        if (wide) ctx.init_aes256_ecb_only(std::span(k256).first<32>());
+        else ctx.init_aes128_ecb_only(std::span(k128).first<16>());
+        const auto& expected = wide ? e256 : e128;
+        for (std::size_t blocks = 0; blocks <= 4; ++blocks) {
+            auto data = plain;
+            ctx.encrypt_blocks_ecb(data.data(), data.data(), blocks);
+            for (std::size_t i = 0; i < plain.size(); ++i)
+                check(data[i] == (i < blocks * 16 ? expected[i] : plain[i]), "AES-ECB prefix and suffix");
+        }
+
+        std::array<std::uint8_t, 16> counter{};
+        counter.fill(0xff);
+        std::array<std::uint8_t, 9 * 16> stream{};
+        ctx.generate_ctr_be128_blocks(counter, stream.data(), 9);
+        for (unsigned i = 0; i < 9; ++i) {
+            std::array<std::uint8_t, 16> input{};
+            input[15] = static_cast<std::uint8_t>(i);
+            const auto block = ctx.encrypt_block(input);
+            check(std::memcmp(block.data(), stream.data() + 16 * i, 16) == 0, "BE128 counter carry");
+            if (i == 8) check(counter == input, "BE128 final counter");
+        }
+
+        // LE32 starts from the supplied value and wraps without carrying into the nonce.
+        counter[7] = 0x3b;
+        write_u32_le(counter.data(), 0xfffffffeu);
+        for (std::size_t n : {0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 127, 128, 129, 255}) {
+            std::array<std::uint8_t, 257> data{};
+            for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(17 * i + n);
+            auto reference = data;
+            for (std::size_t offset = 0; offset < n; offset += 16) {
+                auto input = counter;
+                write_u32_le(input.data(), 0xfffffffeu + static_cast<std::uint32_t>(offset / 16));
+                const auto block = ctx.encrypt_block(input);
+                for (std::size_t j = 0; j < std::min<std::size_t>(16, n - offset); ++j)
+                    reference[1 + offset + j] ^= block[j];
+            }
+            ctx.xor_ctr_le32(counter, data.data() + 1, data.data() + 1, n);
+            check(data == reference, "LE32 wrap, unaligned in-place tail and guard bytes");
+        }
+        ctx.wipe_ecb_only();
+    }
+}
+
 void test_low_level_primitives_and_crypto() {
+    test_aes_counter_batches();
     // Hardware SHA-256 (NIST short + multi-KB streaming)
     auto h = crypto::Sha256::hash("abc");
     check(to_lower_hex(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 NIST vector");
