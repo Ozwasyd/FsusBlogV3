@@ -535,6 +535,52 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
 })
 
+test('FSPK admission resolves posting IDs in bounded and sparse ranges without publishing partial results', () => {
+  for (const ids of [[20, 21, 22], [20, 22, 2067], [20, 22, 2068], [20, 22, 0x7fffffff]]) {
+    const docs = ids.map(id => ({ id, title: 'Example', summary: '', views: 0, publishedAt: 1_700_000_000_000, length: 5 }))
+    const make = (postings: number[], positions = false) => buildSyntheticFspkPage(docs, [{
+      hash: 0xffffffff, idf: 1,
+      postings: postings.map(docId => ({
+        docId, titleBucket: 0, metaBucket: 0, bodyBucket: 1,
+        positions: positions ? [{ pos: 1, field: 4, width: 1 }] : [],
+      })),
+    }])
+    const page = make(ids)
+    const storage = new Uint8Array(page.byteLength + 3)
+    storage.set(page, 3)
+    const unaligned = storage.subarray(3)
+    const accepted = new Set<number>()
+    assert.deepEqual(validateCorpusPage(unaligned, accepted), {
+      docCount: ids.length, firstArticleId: ids[0], lastArticleId: ids[2],
+    })
+    assert.deepEqual([...accepted], ids)
+    const summary = summarizeAdmittedPage(unaligned, 5)
+    assert.deepEqual(summary?.hashes, new Uint32Array([0xffffffff]))
+    assert.deepEqual(summary?.counts, new Uint8Array([3]))
+    validateCorpusPage(make([ids[1], ids[2]], true))
+
+    const invalid = [[19], [ids[0], ids[0]], [ids[2] + 1]]
+    if (ids[1] > ids[0] + 1) invalid.push([ids[0], ids[0] + 1])
+    for (const values of invalid) {
+      const seen = new Set([9])
+      assert.throws(() => validateCorpusPage(make(values), seen), /posting document ID/)
+      assert.deepEqual([...seen], [9])
+    }
+    const header = L.SearchPackagePayloadOffset
+    const record = header + L.SearchShardHeaderSize
+    const view = new DataView(page.buffer)
+    const posting = header + view.getUint32(header + 60, true)
+    view.setUint32(record + 16, 1, true)
+    assert.throws(() => validateCorpusPage(page), /posting end or position flag/)
+    view.setUint32(record + 16, 0, true)
+    page[posting + 2] = 255 // Title bucket, after the one-byte count and first ID.
+    assert.throws(() => validateCorpusPage(page), /term frequency/)
+    page[posting + 2] = 0
+    view.setFloat32(record + 4, Number.NaN, true)
+    assert.throws(() => validateCorpusPage(page), /term metadata/)
+  }
+})
+
 test('Page frequencies preserve unsigned hashes, long document totals and every supported DF width', () => {
   const doc = { title: 'Alpha', summary: '', length: 30_000_000, views: 0, publishedAt: 1_700_000_000_000 }
   const docs = Array.from({ length: 200 }, (_, i) => ({ ...doc, id: i + 1 }))

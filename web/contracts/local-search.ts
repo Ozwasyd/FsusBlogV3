@@ -507,7 +507,7 @@ export type ValidatedCorpusPage = Readonly<{
   lastArticleId: number;
 }>;
 
-/** Zero-allocation canonical FSPK v4 shard validation enforcing every wire invariant on cold admission. */
+/** Validate a complete FSPK v4 shard before publishing any document IDs. */
 export function validateCorpusPage(
   payload: Uint8Array,
   seenIds?: Set<number>,
@@ -593,17 +593,26 @@ export function validateCorpusPage(
     }
     requireWire(consumedReferences === referenceCount, 'shard tag references');
 
+    // IDs are now strictly increasing. Map nearby IDs to row + 1 (zero means
+    // absent), limiting the table to 4 KiB even for a page with large ID gaps.
+    const firstId = docCount ? docIds[0] : 0;
+    const span = lastId - firstId + 1;
+    const rows = span <= 2048 && termCount > 0 ? new Uint16Array(span) : undefined;
+    if (rows) {
+      for (let i = 0; i < docCount; i++) rows[docIds[i] - firstId] = i + 1;
+    }
+    const view = b.view;
     let priorHash = -1;
     let consumed = postingAt;
     for (let i = 0; i < termCount; i++) {
       const at = termAt + i * L.SearchTermRecordSize;
-      const hash = b.u32(at);
-      const idf = b.f32(at + 4);
-      const offset = postingAt + b.u32(at + 8);
-      const length = b.u32(at + 12);
-      const positionFlag = b.u32(at + 16);
+      const hash = view.getUint32(at, true);
+      const idf = view.getFloat32(at + 4, true);
+      const offset = postingAt + view.getUint32(at + 8, true);
+      const length = view.getUint32(at + 12, true);
+      const positionFlag = view.getUint32(at + 16, true);
       requireWire(hash > priorHash && Number.isFinite(idf) && idf > 0 && offset === consumed &&
-        length > 0 && offset + length <= end && positionFlag <= 1 && b.u32(at + 20) === 0, 'term metadata');
+        length > 0 && offset + length <= end && positionFlag <= 1 && view.getUint32(at + 20, true) === 0, 'term metadata');
       const termEnd = offset + length;
       const hasPosFlag = positionFlag === 1;
       const read = new PostingReader(b, offset, termEnd);
@@ -615,14 +624,22 @@ export function validateCorpusPage(
       for (let d = 0; d < count; d++) {
         const delta = read.vint();
         id += delta;
-        const row = delta > 0 ? findSortedU32(docIds, id, rowHint) : -1;
+        const row = rows ? (rows[id - firstId] ?? 0) - 1 : findSortedU32(docIds, id, rowHint);
         requireWire(delta > 0 && row >= 0 && read.offset + 3 < termEnd, 'posting document ID');
         rowHint = row + 1;
         const docLen = docLengths[row];
-        const title = tf[b.u8(read.offset++)];
-        const meta = tf[b.u8(read.offset++)];
-        const body = tf[b.u8(read.offset++)];
+        // The preceding length check covers three frequency buckets and the
+        // first position-count byte. Only a literal zero can skip the varint.
+        const flags = view.getUint32(read.offset, true);
+        const title = tf[flags & 255];
+        const meta = tf[(flags >>> 8) & 255];
+        const body = tf[(flags >>> 16) & 255];
         requireWire(title !== undefined && meta !== undefined && body !== undefined && title + meta + body > 0, 'term frequency');
+        read.offset += 3;
+        if ((flags >>> 24) === 0) {
+          read.offset++;
+          continue;
+        }
         const positions = read.vint();
         requireWire((hasPosFlag || positions === 0) && positions <= docLen * maxWord &&
           positions * 3 <= termEnd - read.offset, 'posting position count');
@@ -658,7 +675,7 @@ export function validateCorpusPage(
     }
     return {
       docCount,
-      firstArticleId: docCount > 0 ? docIds[0] : 0,
+      firstArticleId: firstId,
       lastArticleId: lastId,
     };
   } catch (error) {
@@ -1430,11 +1447,14 @@ export function summarizeAdmittedPage(payload: Uint8Array, budget: number): Page
   const hashes = new Uint32Array(data, 0, termCount);
   const counts = new Uint8Array(data, hashes.byteLength, termCount);
   // FSPK validation guarantees strictly increasing hashes and a count in [1, docCount].
+  const view = b.view;
   for (let i = 0; i < termCount; i++) {
     const at = termAt + i * L.SearchTermRecordSize;
-    hashes[i] = b.u32(at);
-    const start = postingAt + b.u32(at + 8);
-    counts[i] = new PostingReader(b, start, start + b.u32(at + 12)).vint();
+    hashes[i] = view.getUint32(at, true);
+    const start = postingAt + view.getUint32(at + 8, true);
+    const end = start + view.getUint32(at + 12, true);
+    const lead = b.u8(start);
+    counts[i] = lead < 128 && start < end ? lead : new PostingReader(b, start, end).vint();
   }
   const totalLength = sumDocumentLengths(b, docAt, docCount);
   return { hashes, counts, documents: docCount, totalLength };
