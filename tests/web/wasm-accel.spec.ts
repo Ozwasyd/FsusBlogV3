@@ -771,6 +771,70 @@ test('Packed prefix counts preserve Float64 scoring and recompute overflowing pa
   verify([[1, 1], [0, 1024], [64, 0], [63, 1023]], [0x0401, 0xffff, 0xffff, 0xffff])
 })
 
+function referencePrefixHits(field: string, prefix: string): number {
+  const words = field.normalize('NFKC').match(/[A-Za-z0-9]+/g) ?? []
+  const starts = (part: string) => part.length > prefix.length && part.toLowerCase().startsWith(prefix)
+  return words.filter(word =>
+    starts(word) || word.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g)?.some(starts)).length
+}
+
+test('Short prefix counts match independent word and subword splits in each field', () => {
+  const words = [
+    'xResearchResearch XMLReader re Re1 1a3 x1a2 123abc RE123',
+    'xBBbc x99abc 99abc x991 9 xREar foo2research xReEntry',
+    'a\x109x a\x199ab \x109x \x19ab Re\x10 \x00Rea',
+    'a'.repeat(96) + 'Reader' + 'rR'.repeat(100) + 'Reader',
+    'ＲＥＡＤ 中英混排 ｘＲｅａｄｅｒ ０９８７',
+    'ZZZBBBabc0a00x99aa x9XbbB XBb 0a1 b1a3',
+  ]
+  const docs = words.map((value, index) => ({
+    id: index + 1, title: words[(index + 1) % words.length].slice(0, 95).replace('\0', ' '),
+    summary: value.padStart(128 + index), length: 100, views: 0, publishedAt: 1_700_000_000_000,
+  }))
+  const page = buildSyntheticFspkPage(docs, [])
+  validateCorpusPage(page)
+  const group = ['r', 're', 'bb', '9', '99', '1a', '0']
+  for (const prefixes of [group, [...group].reverse(), ...group.map(p => [p])]) {
+    const plan = planLocalSearchQuery(prefixes.join(' '))
+    assert.deepEqual(plan.contentConcepts.map(c => c.shortAsciiPrefix), prefixes)
+    const weights = new Float64Array(prefixes.length * docs.length)
+    const expected = prefixes.flatMap(p => docs.map(doc =>
+      referencePrefixHits(doc.title, p) * (4.5 * 0.5) + referencePrefixHits(doc.summary, p) * (2.2 * 0.25)))
+    for (let i = 0; i < 2; i++) {
+      const stats = createGlobalCorpusStats()
+      accumulateGlobalCorpusStats(page, plan, stats, weights)
+      assert.deepEqual([...weights], expected)
+      finalizeGlobalCorpusStats(stats)
+      assert.deepEqual(scoreAdmittedCorpusPageGlobal(page, plan, stats, weights),
+        scoreAdmittedCorpusPageGlobal(page, plan, stats))
+    }
+  }
+})
+
+test('Global and standalone short prefixes preserve their original length guards', () => {
+  const page = buildSyntheticFspkPage(['ﬃx', 'ﬃ'].map((title, i) => ({
+    id: i + 1, title, summary: '\x10x', length: 10, views: 0, publishedAt: 1_700_000_000_000,
+  })), [])
+  // The grouped pass gates on the minimum length before NFKC expands the ligature.
+  const plan = planLocalSearchQuery('ff f ff')
+  const stats = createGlobalCorpusStats()
+  const weights = new Float64Array(4)
+  accumulateGlobalCorpusStats(page, plan, stats, weights)
+  finalizeGlobalCorpusStats(stats)
+  assert.deepEqual([...stats.shortPrefixDfs], [['ff', 1], ['f', 1]])
+  assert.deepEqual([...weights], [2.25, 0, 2.25, 0])
+  assert.deepEqual(scoreAdmittedCorpusPageGlobal(page, plan, stats).map(hit => hit.id), [1])
+
+  // Standalone APIs gate each prefix separately, skip invalid entries and count duplicates.
+  const score = queryCorpusPage(page, [], ['f']).matches.get(1)
+  assert.ok(score !== undefined && score > 0)
+  const skipped = ['ff', '', 'ffi', 'F', 'f.', '0']
+  assert.equal(queryCorpusPage(page, [], skipped).matches.size, 0)
+  const duplicate = ['f', ...skipped, 'f']
+  assert.deepEqual([...queryCorpusPage(page, [], duplicate).matches], [[1, 2 * score]])
+  assert.deepEqual(scoreAdmittedCorpusPage(page, [], duplicate).map(hit => hit.score), [2 * score])
+})
+
 test('Global short prefixes count shared metadata and preserve mixed-script ranking across FSPK pages', () => {
   const doc = { summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }
   const first = buildSyntheticFspkPage([
