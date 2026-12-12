@@ -803,6 +803,13 @@ void test_stream_writes() {
                 std::ranges::equal(bytes, as_bytes(expected)), "Stream parts arrive in order with one final offset");
     };
     const auto prefix = as_bytes("H"), block = as_bytes("123"), data = as_bytes("D"), body = as_bytes("abc");
+    const auto hinted = open();
+    require(srv.write_stream_pair(hinted, prefix, block, false, std::numeric_limits<std::size_t>::max() - 4) == 4,
+            "A capacity hint cannot overflow or inflate the accepted prefix");
+    const auto window = srv.stream_send_window(hinted);
+    require(window.buffered == 4 && window.room == QuicConnection::MaxStreamSendBuffer - 4 &&
+            srv.write_stream_pair(hinted, data, body, true) == 4, "Reservation leaves the tail unqueued");
+    deliver(hinted, "H123Dabc");
     const auto sid = open();
     require(srv.write_h3_response_inline(sid, prefix, block, false, data, body, 5) == Result::Complete,
             "One byte below high water allows the complete DATA frame");
@@ -844,6 +851,14 @@ void test_stream_writes() {
             srv.stream_send_room(full) == 2, "An oversized DATA frame leaves both of its parts unqueued");
     require(srv.write_h3_response_inline(full, prefix, block, false, {}, {}, limit) == Result::Failed &&
             srv.stream_send_room(full) == 2, "A short buffer rejects both header parts atomically");
+    // Hold the ACK. Packetization reduces unsent bytes but must not give
+    // an HTTP/3 DATA producer extra room in the retained send buffer.
+    now += 500'000;
+    srv.on_timeout(now);
+    srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 4);
+    const auto retained = srv.stream_send_window(full);
+    require(retained.buffered < limit - 2 && retained.room == 2,
+            "Only acknowledgements can release the retained stream prefix");
     require(srv.write_stream_pair(full, data, body, true) == 2 && srv.stream_send_room(full) == 0,
             "A partial pair fills the remaining space");
     pump(12);
@@ -1557,6 +1572,135 @@ void test_http3_critical_streams() {
     }
 }
 
+void run_http3_response_room(bool file) {
+    using namespace http3;
+    using namespace quic;
+    constexpr auto cap = QuicConnection::MaxStreamSendBuffer;
+    constexpr auto chunk = ServerConnection::OutboundDataFrameChunk;
+    static_assert(cap % chunk == 0);
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("roomcli1")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("roomdcid")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("roomsrv1")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    ClientConnection cli(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    ServerConnection srv(cfg, server_id, initial, client_id, now);
+
+    std::optional<std::uint64_t> waiting;
+    const auto dispatch = [&](std::uint64_t id, http::Request&) -> std::optional<http::Response> {
+        require(!waiting, "Dispatch the request exactly once");
+        waiting = id;
+        return std::nullopt;
+    };
+    constexpr std::uint64_t file_base = 37;
+    std::size_t requested = 0;
+    std::shared_ptr<ServerConnection::FileRead> pending;
+    const ServerConnection::FileReader reader = [&](std::uint64_t id, const auto& fd,
+                                                     std::uint64_t offset, std::size_t length) {
+        require(file && waiting == id && !pending && offset == file_base + requested &&
+                length && length <= cap - requested, "Issue one contiguous file window within the body");
+        pending = std::make_shared<ServerConnection::FileRead>();
+        pending->length = length;
+        pending->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
+        pending->received = fd->pread_exact({pending->bytes.get(), length}, offset);
+        requested += length;
+        return pending;
+    };
+    const auto publish = [&] {
+        require(!pending->cancel.stop_requested() && srv.complete_file_read(*waiting, pending),
+                "Publish the completed read on a later turn");
+        pending.reset();
+    };
+    const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now, dispatch, {}, reader) && !srv.is_draining(); };
+    const auto to_client = [&](auto dg) { return cli.on_datagram(dg, now) && !cli.is_draining(); };
+    const auto exchange = [&](int turns) {
+        for (int i = 0; i < turns; ++i) {
+            if (pending) publish();
+            cli.on_timeout(now);
+            cli.poll_transmit(now, to_server, 64);
+            now += 500'000;
+            srv.on_timeout(now, reader);
+            srv.poll_transmit(now, to_client, 64, reader);
+            now += 500'000;
+        }
+    };
+    exchange(32);
+    require(cli.is_established() && srv.is_established() && cli.peer_settings_received(), "Complete H3 setup");
+    const auto sid = cli.send_request("GET", "localhost", "/room").value();
+    require(cli.poll_transmit(now, to_server, 8) && waiting == sid, "Defer the response");
+    auto body = std::make_shared<std::vector<std::uint8_t>>(cap);
+    for (std::size_t i = 0; i < cap; ++i) (*body)[i] = static_cast<std::uint8_t>(i * 57 + i / 347);
+    http::Response response;
+    if (file) {
+        response.sendfile_fd = sys::FileFd::create_unlinked_temp();
+        response.sendfile_fd.pwrite_all(*body, file_base);
+        response.sendfile_offset = file_base;
+        response.sendfile_length = body->size();
+    } else {
+        response = http::Response::aeds_shared(body, std::span(*body));
+    }
+    require(srv.complete(sid, std::move(response)) && srv.has_responding_streams(), "Queue response HEADERS");
+    const auto queue = [&] {
+        const auto frames = srv.pump(now, reader);
+        if (!pending) return frames;
+        require(!frames, "Do not queue DATA before read completion");
+        publish();
+        return srv.pump(now, reader);
+    };
+
+    // Keep one hole in the sender's ACKed stream prefix. Delay the first
+    // packet of each flight until the following packets' ACK declares it
+    // lost, then deliver it so the client can read and return flow credit.
+    // Subsequent flights start with a retransmission of the same prefix.
+    // Use one clock tick to exercise packet-threshold recovery without PTO.
+    auto& tx = srv.quic();
+    std::vector<std::uint8_t> late;
+    const auto drain = [&] {
+        while (tx.stream_send_buffered(sid) >= ServerConnection::StreamSendHighWater) {
+            const auto buffered = tx.stream_send_buffered(sid);
+            late.clear();
+            const auto n = tx.poll_transmit(now, [&](auto dg) {
+                if (!late.empty()) return to_client(dg);
+                late.assign(dg.begin(), dg.end());
+                return true;
+            }, 12);
+            require(n >= 4 && tx.stream_send_buffered(sid) < buffered, "Send fresh bytes beyond the gap");
+            const auto lost = tx.stats().packets_lost;
+            require(cli.poll_transmit(now, [&](auto dg) { return tx.on_datagram(dg, now); }, 8) &&
+                    tx.stats().packets_lost > lost && to_client(late), "Deliver the late prefix after recovery starts");
+        }
+    };
+    // Advance HTTP/3 separately from QUIC to observe the final frame boundary.
+    for (std::size_t i = 0; i < cap / chunk - 1; ++i) {
+        drain();
+        require(queue() == 1, "Queue one full DATA frame");
+    }
+    drain();
+    constexpr auto header = varint_encoded_len(frame_type::Data) + varint_encoded_len(chunk);
+    const auto window = tx.stream_send_window(sid);
+    require(window.room > header && window.room < chunk && window.buffered < ServerConnection::StreamSendHighWater,
+            "Sent bytes and frame headers leave less than one DATA frame of actual room");
+    require(queue() == 1 && tx.stream_send_room(sid) <= header && !srv.pump(now, reader) &&
+            !pending && requested < cap && srv.has_responding_streams() && srv.active_stream_count() == 1 &&
+            !srv.take_streams_completed_delta(), "A short final write cannot retire the response");
+
+    exchange(128);
+    const auto* view = cli.response(sid);
+    require(cli.is_established() && srv.is_established() && view && view->complete && !view->reset &&
+            view->status == 200 && view->body == *body && srv.take_streams_completed_delta() == 1 &&
+            !pending && requested == (file ? cap : 0) && !srv.active_stream_count() &&
+            !srv.has_responding_streams() && cli.release_response(sid),
+            "Acknowledging the prefix frees room for the complete response through FIN");
+}
+
+void test_http3_response_room() {
+    run_http3_response_room(false);
+    run_http3_response_room(true);
+}
+
 void test_http3_recovered_response() {
     using namespace http3;
     using namespace quic;
@@ -1709,6 +1853,7 @@ void test_http3_fragmented_upload() {
     const auto initial = ConnectionId::from_span(as_bytes("upload02")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("upload03")).value();
     QuicConnectionConfig cfg{};
+    cfg.max_concurrent_bidi_streams = 128;
     cfg.role = QuicRole::Client;
     ClientConnection cli(cfg, client_id, initial, now);
     cfg.role = QuicRole::Server;
@@ -1834,6 +1979,52 @@ void test_http3_fragmented_upload() {
             "A late worker completion cannot consume the replacement stream's budget");
     while (!workers.empty()) finish_worker();
     require(srv.active_stream_count() == 0 && !srv.is_draining(), "All upload slots retire");
+
+    // Complete several worker responses together, without a QUIC transmit
+    // between them. Each body needs one full DATA frame and a short tail.
+    (void)srv.take_streams_completed_delta();
+    constexpr auto chunk = ServerConnection::OutboundDataFrameChunk;
+    for (std::size_t width : {2u, 3u, 65u}) {
+        std::vector<std::uint64_t> ids;
+        std::vector<std::weak_ptr<http::OwnedBody>> owners;
+        for (std::size_t i = 0; i < width; ++i) ids.push_back(post(chunk + i + 1));
+        require(workers.size() == width, "Hold every upload until all responses are ready");
+        for (std::size_t i = 0; i < width; ++i) {
+            auto owner = std::make_shared<http::OwnedBody>(std::move(workers[i].second));
+            owners.emplace_back(owner);
+            require(workers[i].first == ids[i] &&
+                    srv.complete(ids[i], http::Response::aeds_shared(owner, owner->bytes())),
+                    "Publish a shared echo response for each worker");
+        }
+        workers.clear();
+        const auto first = std::min(width, 64uz);
+        require(srv.pump(now) == first && srv.take_streams_completed_delta() == 0 &&
+                srv.active_stream_count() == width, "Start at most 64 distinct responses per sweep");
+        for (std::size_t i = 0; i < width; ++i) {
+            require(!owners[i].expired() && (srv.quic().stream_send_buffered(ids[i]) > chunk) == (i < first),
+                    "Only the first group starts DATA and all owners remain live");
+        }
+        if (width > first) {
+            // The next sweep first reaches the previously skipped stream,
+            // leaving room for only 63 tails. Two responses still need their tails.
+            require(srv.pump(now) == first && srv.take_streams_completed_delta() == first - 1 &&
+                    srv.active_stream_count() == 2 && srv.quic().stream_send_buffered(ids.back()) > chunk &&
+                    !owners[first - 1].expired() && !owners.back().expired(),
+                    "Resume after a capped sweep without skipping the last response");
+        }
+        const auto tails = width > first ? 2 : width;
+        require(srv.pump(now) == tails && srv.take_streams_completed_delta() == tails &&
+                !srv.active_stream_count() && !srv.has_responding_streams() &&
+                std::ranges::all_of(owners, [](const auto& owner) { return owner.expired(); }),
+                "Every short tail queues FIN and releases its owner exactly once");
+        pump(128);
+        for (std::size_t i = 0; i < width; ++i) {
+            const auto* response = cli.response(ids[i]);
+            require(response && response->complete && response->status == 200 &&
+                    std::ranges::equal(response->body, std::span(payload).first(chunk + i + 1)) &&
+                    cli.release_response(ids[i]), "Deliver the complete echo after releasing its owner");
+        }
+    }
 }
 
 void test_http3_qpack_and_connection() {
@@ -2260,6 +2451,13 @@ void test_http3_qpack_and_connection() {
             pending_read->received = fd->pread_exact({pending_read->bytes.get(), length}, offset);
             return pending_read;
         };
+        bool refused = false;
+        const ServerConnection::FileReader refuse_file = [&](std::uint64_t, const auto&, std::uint64_t, std::size_t) {
+            refused = true;
+            return std::shared_ptr<ServerConnection::FileRead>{};
+        };
+        for (int turn = 0; turn < 16 && !refused; ++turn) pump(1, 500'000LL, refuse_file);
+        require(refused && !srv.complete_file_read(s_window, {}), "An empty file window cannot signal readiness");
         for (int turn = 0; turn < 48; ++turn) {
             if (pending_read) {
                 check(srv.complete_file_read(s_window, pending_read), "H3 accepts the async file window completion");
@@ -2290,6 +2488,9 @@ void test_http3_qpack_and_connection() {
         for (int turn = 0; turn < 16 && !pending_read; ++turn) pump(1, 5'000'000LL, read_file);
         check(pending_read && read_requests == 3, "H3 response has another asynchronous file window");
         const auto buffered_before = srv.quic().stream_send_buffered(s_ready_cancel);
+        require(pending_read && !srv.pump(now) && !pending_read->cancel.stop_requested() &&
+                srv.quic().stream_send_buffered(s_ready_cancel) == buffered_before,
+                "An omitted reader cannot bypass a pending async window");
         check(srv.complete_file_read(s_ready_cancel, pending_read) && srv.has_responding_streams() &&
               srv.quic().stream_send_buffered(s_ready_cancel) == buffered_before,
               "H3 marks the file window ready without adding DATA to the stream");
@@ -2313,6 +2514,49 @@ void test_http3_qpack_and_connection() {
         check(r_ready_cancel && r_ready_cancel->reset && r_ready_cancel->body.empty() &&
               r_ready_cancel->reset_error_code == h3_error::RequestCancelled,
               "H3 cancels the ready file before sending any DATA");
+
+        // Delay the final paced window by exhausting the async file queue.
+        // Once its pacing delay has elapsed, only the queue backoff should
+        // wake the connection. Cancelling before the retry must disarm it.
+        (void)srv.take_streams_completed_delta();
+        const auto paced_id = cli.send_request("GET", "localhost", "/asset").value();
+        std::size_t attempts = 0;
+        const ServerConnection::FileReader limited = [&](std::uint64_t sid, const auto& fd,
+                std::uint64_t offset, std::size_t length) -> std::shared_ptr<ServerConnection::FileRead> {
+            constexpr std::array<std::size_t, 3> starts{0, 32768, 98304};
+            constexpr std::array<std::size_t, 3> sizes{32768, 65536, 32768};
+            require(!pending_read && sid == paced_id && attempts < starts.size() &&
+                    offset == starts[attempts] && length == sizes[attempts], "Submit each paced window once");
+            if (++attempts == 3) return {};
+            pending_read = std::make_shared<ServerConnection::FileRead>();
+            pending_read->length = length;
+            pending_read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
+            pending_read->received = fd->pread_exact({pending_read->bytes.get(), length}, offset);
+            return pending_read;
+        };
+        for (int turn = 0; turn < 16 && !pending_read; ++turn) pump(1, 500'000LL, limited);
+        const auto finish_read = [&] {
+            require(pending_read && srv.complete_file_read(paced_id, pending_read), "Publish a paced file window");
+            pending_read.reset();
+            require(srv.pump(now, limited) == 1, "Write exactly one frame from the ready window");
+        };
+        finish_read();
+        require(!srv.pump(now, limited) && attempts == 2, "Start the first paced read after the burst");
+        finish_read();
+        // 64 KiB at 512 KiB/s costs 125 ms. Drain the first two windows
+        // while advancing only the simulated clock, up to 5 ms before expiry.
+        pump(12, 5'000'000LL, limited);
+        require(attempts == 2, "Respect the full pacing interval");
+        now += 5'000'000LL;
+        require(!srv.pump(now, limited) && attempts == 3 && srv.quic().next_deadline_ns() > now + 5'000'000LL &&
+                srv.next_deadline_ns() == now + 5'000'000LL, "Queue backoff supersedes the expired pace timer");
+        cli.quic().stop_sending(paced_id, h3_error::RequestCancelled);
+        pump(16, 500'000LL, limited);
+        const auto* stopped = cli.response(paced_id);
+        require(stopped && stopped->reset && stopped->reset_error_code == h3_error::RequestCancelled &&
+                attempts == 3 && !srv.has_responding_streams() && !srv.take_streams_completed_delta() &&
+                srv.next_deadline_ns() == srv.quic().next_deadline_ns() && srv.next_deadline_ns() > now,
+                "Cancelling during backoff cannot report FIN or leave an expired file timer");
 
         const auto s_neighbor = cli.send_request("GET", "localhost", "/hello").value();
         pump(16);
@@ -2371,12 +2615,20 @@ void test_http3_qpack_and_connection() {
         scfg.alpn = "h3";
         ServerConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
 
+        std::weak_ptr<std::vector<std::uint8_t>> inline_owner;
         int once_dispatches = 0;
         ServerConnection::Dispatch dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
             req.trace_id = "w4-h3";
             if (req.path == "/once") {
                 ++once_dispatches;
                 return http::Response::text("executed-once", 200);
+            }
+            if (req.path == "/inline") {
+                auto owner = std::make_shared<std::vector<std::uint8_t>>(1536, 0xA7);
+                inline_owner = owner;
+                auto r = http::Response::aeds_shared(owner, std::span(*owner));
+                r.set_header("ETag", "\"inline\"");
+                return r;
             }
             if (req.path == "/pinned-big") {
                 auto guard = rcu.read_guard();
@@ -2466,6 +2718,25 @@ void test_http3_qpack_and_connection() {
               "H3 96 KiB promoted RcuBorrowPin response delivered bit-exact");
         check(!big_snap_alive.load(std::memory_order_acquire),
               "H3 promoted 96 KiB snapshot released cleanly once stream finished");
+
+        // Reuse the buffered response slot. QUIC must own the complete
+        // inline response before any packet is sent to the client.
+        const auto slots = srv.allocated_req_slots();
+        (void)srv.take_streams_completed_delta();
+        const auto s_inline = cli.send_request("GET", "localhost", "/inline").value();
+        require(cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now, dispatch); }, 8) &&
+                srv.take_streams_completed_delta() == 1 && srv.allocated_req_slots() == slots &&
+                !srv.active_stream_count() && !srv.has_responding_streams() &&
+                srv.quic().stream_send_buffered(s_inline) > 1536 && inline_owner.expired(),
+                "Inline completion releases the application owner before transmission");
+        pump(8);
+        const auto* r_inline = cli.response(s_inline);
+        require(r_inline && r_inline->complete && !r_inline->reset && r_inline->status == 200 &&
+                r_inline->body.size() == 1536 &&
+                std::ranges::all_of(r_inline->body, [](auto b) { return b == 0xA7; }) &&
+                std::ranges::any_of(r_inline->headers, [](const auto& h) {
+                    return h.name == "etag" && h.value == "\"inline\"";
+                }) && cli.release_response(s_inline), "The recycled slot delivers the new body and ETag through FIN");
 
         // 3c. 200-stream rapid churn (50 waves x 4 streams: GET, HEAD, 204, RESET_STREAM)
         // Verifies flat pooled stream tables recycle slots without leaking or growing linearly!
@@ -3322,6 +3593,7 @@ const fsus::test::Registrar reg_quic_writes{"quic", "stream_writes", fsus::test:
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::test::Tier::Fast, test_http3_critical_streams};
+const fsus::test::Registrar reg_h3_room{"http3", "response_room", fsus::test::Tier::Fast, test_http3_response_room};
 const fsus::test::Registrar reg_h3_download{"http3", "recovered_response", fsus::test::Tier::Fast, test_http3_recovered_response};
 const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};

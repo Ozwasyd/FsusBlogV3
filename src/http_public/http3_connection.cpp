@@ -432,8 +432,7 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
         respond_rr_order_[rr_pos] = last_slot;
         respond_rr_order_.pop_back();
         if (last_slot != idx) req_slots_[last_slot].respond_rr_pos = rr_pos;
-        if (!respond_rr_order_.empty()) respond_rr_cursor_ %= respond_rr_order_.size();
-        else respond_rr_cursor_ = 0;
+        if (respond_rr_cursor_ >= respond_rr_order_.size()) respond_rr_cursor_ = 0;
     }
     req_slots_.release(idx);
 }
@@ -461,7 +460,7 @@ bool ServerConnection::emit_413_and_reject(std::uint64_t sid) {
     return true;
 }
 
-bool ServerConnection::respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta) {
+bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& response, ResponseMeta meta) {
     const std::uint64_t sid = st.id;
     if (response.worker_lane != http::WorkerLane::None || response.is_deferred() || response.status < 200) {
         quic_.reset_stream(sid, h3_error::InternalError);
@@ -687,7 +686,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         response.materialize_lifetime_guard();
         st.owned_cost = owned_cost;
         owned_response_bytes_ += owned_cost;
-        st.response = std::move(response);
+        st.response.emplace(std::move(response));
     }
 
     if (st.respond_rr_pos == kNoReqSlot) {
@@ -957,7 +956,7 @@ bool ServerConnection::complete(std::uint64_t stream_id, http::Response response
 }
 
 bool ServerConnection::complete_file_read(std::uint64_t stream_id, const std::shared_ptr<FileRead>& read) noexcept {
-    if (!quic_.is_established()) return false;
+    if (!read || !quic_.is_established()) return false;
     const std::size_t idx = find_req_slot(stream_id);
     if (idx == kNoReqSlot || !req_slots_[idx].file || req_slots_[idx].file->read != read) return false;
     req_slots_[idx].file->read_ready = true;
@@ -975,17 +974,50 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
         if (finished_cnt < finished_sids.size()) finished_sids[finished_cnt++] = sid;
     };
 
-    for (std::size_t step = 0; step < n && frames_written < 64 && finished_cnt < finished_sids.size(); ++step) {
-        const std::size_t idx = (respond_rr_cursor_ + step) % n;
+    static_assert(quic::varint_encoded_len(frame_type::Data) == 1);
+    constexpr auto max_prefix = 1 + quic::varint_encoded_len(OutboundDataFrameChunk);
+    const auto queue_data = [&](std::uint64_t sid, std::span<const std::uint8_t> bytes, bool final,
+                                std::size_t following) {
+        std::array<std::uint8_t, max_prefix> prefix;
+        prefix[0] = frame_type::Data;
+        const auto len = quic::write_varint(prefix.data() + 1, prefix.size() - 1, bytes.size());
+        if (len) {
+            const auto header = std::span(prefix).first(1 + len);
+            // Reserve for an already available tail that fits within one
+            // high-water window. Each DATA frame still gets its own turn.
+            static_assert(OutboundDataFrameChunk <= StreamSendHighWater);
+            constexpr auto limit = StreamSendHighWater - OutboundDataFrameChunk;
+            const auto extra = following && following <= limit
+                ? following + ((following + OutboundDataFrameChunk - 1) / OutboundDataFrameChunk) * max_prefix : 0;
+            if (quic_.write_stream_pair(sid, header, bytes, final, extra) == header.size() + bytes.size()) return true;
+        }
+        quic_.reset_stream(sid, h3_error::InternalError);
+        mark_finished(sid);
+        return false;
+    };
+
+    // Completed streams leave the order only after this sweep. Visit each
+    // slot at most once, keeping the next sweep's cursor separate.
+    auto next = respond_rr_cursor_;
+    std::size_t visited = 0;
+    for (; visited < n && frames_written < 64 && finished_cnt < finished_sids.size(); ++visited) {
+        const auto idx = next;
+        if (++next == n) next = 0;
         const std::size_t slot_idx = respond_rr_order_[idx];
         auto& st = req_slots_[slot_idx];
         if (st.phase != ReqPhase::Responding) continue;
         const std::uint64_t sid = st.id;
 
-        const std::size_t buffered = quic_.stream_send_buffered(sid);
-        if (buffered >= StreamSendHighWater || !quic_.stream_can_send_more(sid)) {
-            continue;
+        // After pacing expires, progress may depend on credit, an async
+        // completion or queue admission. None needs the old pace deadline.
+        if (st.file && st.file->next_pace_ns > 0 && st.file->next_pace_ns <= now_ns) {
+            st.file->next_pace_ns = 0;
         }
+        // Watermark applies to unsent bytes. The hard limit also counts
+        // unacknowledged bytes and must fit the complete DATA header.
+        const auto [buffered, room] = quic_.stream_send_window(sid);
+        if (buffered >= StreamSendHighWater || room <= max_prefix) continue;
+        const auto qroom = room - max_prefix;
 
         if (st.file) {
             auto& file = *st.file;
@@ -1001,14 +1033,13 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
             const std::size_t remaining = file.length - st.body_sent;
             const std::size_t burst_remaining = (!paced && file.burst_bytes > st.body_sent)
                 ? std::min(remaining, file.burst_bytes - st.body_sent) : remaining;
-            // Also keep room for DATA frame header (max 16 bytes) inside QUIC stream buffer
-            const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > buffered + 32)
-                ? (quic::QuicConnection::MaxStreamSendBuffer - buffered - 32) : 0;
             const std::size_t chunk = std::min({burst_remaining, OutboundDataFrameChunk, qroom});
             if (chunk == 0) continue;
 
             std::span<const std::uint8_t> payload_span{};
-            if (read_file) {
+            // A pending window stays worker-owned until publication, even
+            // when this particular pump was called without a submitter.
+            if (file.read || read_file) {
                 if (!file.read) {
                     if (now_ns > 0 && file_retry_ns_ > now_ns) continue;
                     // The last full frame may cross the soft high-water mark as in a single read.
@@ -1055,17 +1086,14 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
             const std::size_t actual = payload_span.size();
             const bool is_final = (st.body_sent + actual >= file.length);
 
-            std::array<std::uint8_t, 16> fh_buf;
-            const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Data);
-            const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, actual);
-            const std::size_t queued = quic_.write_stream_pair(
-                sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), payload_span, is_final);
+            // A partially admitted read can give the buffer an irregular
+            // capacity that then doubles throughout a long transfer. Only
+            // anticipate the final suffix or a full initial window.
+            const auto available = file.read ? file.read->received - file.read_sent : actual;
+            const auto ready = available == remaining || (!st.body_sent && available == StreamSendHighWater)
+                ? available - actual : 0;
+            if (!queue_data(sid, payload_span, is_final, ready)) continue;
             if (file.read) {
-                if (file.read->length > OutboundDataFrameChunk && queued != tlen + llen + actual) {
-                    quic_.reset_stream(sid, h3_error::InternalError);
-                    mark_finished(sid);
-                    continue;
-                }
                 file.read_sent += actual;
                 if (file.read_sent == file.read->received) {
                     file.read.reset();
@@ -1088,25 +1116,18 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
                 file.next_pace_ns = now_ns + std::max<std::int64_t>(delay_ns, 10'000LL);
             }
         } else {
-            const auto mem = response_mem_body(st.response);
+            const auto mem = response_mem_body(*st.response);
             const std::size_t remaining = (st.body_sent < mem.size()) ? (mem.size() - st.body_sent) : 0;
             if (remaining == 0) {
                 ++streams_completed_delta_;
                 mark_finished(sid);
                 continue;
             }
-            const std::size_t qroom = (quic::QuicConnection::MaxStreamSendBuffer > buffered + 32)
-                ? (quic::QuicConnection::MaxStreamSendBuffer - buffered - 32) : 0;
             const std::size_t chunk = std::min<std::size_t>({remaining, OutboundDataFrameChunk, qroom});
             if (chunk == 0) continue;
             const bool is_final = (st.body_sent + chunk >= mem.size());
 
-            std::array<std::uint8_t, 16> fh_buf;
-            const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Data);
-            const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, chunk);
-            (void)quic_.write_stream_pair(
-                sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen),
-                mem.subspan(st.body_sent, chunk), is_final);
+            if (!queue_data(sid, mem.subspan(st.body_sent, chunk), is_final, remaining - chunk)) continue;
             st.body_sent += chunk;
             ++frames_written;
             if (is_final) {
@@ -1114,9 +1135,12 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
                 mark_finished(sid);
             }
         }
-        respond_rr_cursor_ = (idx + 1) % n;
+        respond_rr_cursor_ = next;
     }
 
+    // An eligible file either obtained a read or rearmed the backoff.
+    // Preserve the deadline when the frame budget cut this sweep short.
+    if (file_retry_ns_ > 0 && file_retry_ns_ <= now_ns && visited == n) file_retry_ns_ = 0;
     for (std::size_t i = 0; i < finished_cnt; ++i) {
         release_request_stream(finished_sids[i]);
     }
@@ -1149,6 +1173,9 @@ void ServerConnection::on_timeout(std::int64_t now_ns, FileReaderRef read_file) 
 
 std::int64_t ServerConnection::next_deadline_ns() const noexcept {
     std::int64_t dl = quic_.next_deadline_ns();
+    // Keep any unexpired admission backoff for new files without waking
+    // an idle connection after the last response has been cancelled.
+    if (respond_rr_order_.empty() || !quic_.is_established()) return dl;
     if (file_retry_ns_ > 0 && (dl == 0 || file_retry_ns_ < dl)) dl = file_retry_ns_;
     if (file_window_retry_ns_ > 0 && (dl == 0 || file_window_retry_ns_ < dl)) dl = file_window_retry_ns_;
     if (paced_file_streams_ > 0) {
