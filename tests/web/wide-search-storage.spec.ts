@@ -1,13 +1,7 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
 import { expect, test } from '@playwright/test'
 import { createWideSearchReader, maxVerifiedPageCacheBytes, type CorpusWindow } from '../../web/src/wideSearchReader'
-
-const sourceRoot = resolve(__dirname, '../../web')
-const compiler = createRequire(join(sourceRoot, 'package.json'))('typescript') as typeof import('typescript')
-const origin = 'http://127.0.0.1:53773'
+import { origin, serveSearchModule } from './wide-search-fixture'
 
 type StorageFixture = Pick<typeof import('../../web/src/wideSearchStorage.ts'), 'withWideSearchStorage'> &
   Pick<typeof import('../../web/src/searchStorageDatabase.ts'), 'minimumPageBytes' | 'open' | 'pageStore'>
@@ -15,7 +9,6 @@ type StorageFixture = Pick<typeof import('../../web/src/wideSearchStorage.ts'), 
 test('wide search packs ordered windows and keeps v1 pages usable', async ({ page }) => {
   const pageErrors: string[] = []
   page.on('pageerror', error => pageErrors.push(error.message))
-  // Keep the production module graph and IndexedDB behavior, with no test entry in the app bundle.
   await page.route(`${origin}/**`, async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/') {
@@ -28,14 +21,7 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
         </script>`,
       })
     }
-    if (!/^\/(?:src|contracts)\/[\w.-]+\.ts$/.test(path)) return route.abort()
-    const file = join(sourceRoot, path.slice(1))
-    const source = await readFile(file, 'utf8')
-    const { outputText } = compiler.transpileModule(source, {
-      fileName: file,
-      compilerOptions: { target: compiler.ScriptTarget.ES2022, module: compiler.ModuleKind.ESNext },
-    })
-    return route.fulfill({ contentType: 'text/javascript', body: outputText })
+    return serveSearchModule(route, path)
   })
   await page.goto(origin)
 

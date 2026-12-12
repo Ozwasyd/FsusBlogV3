@@ -2,7 +2,7 @@ import { ApiError, ProtocolError } from '../contracts/aeds.ts'
 import {
   accumulateGlobalCorpusStats, allocateSinglePrefixWeights, createGlobalCorpusStats, decodeCorpusDocuments,
   encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, scoreAdmittedCorpusPageGlobal,
-  selectGlobalTieredHits, validateCorpusPage, type PublicSearchSort,
+  selectGlobalTieredHits, validateCorpusPage, type GlobalCorpusStats, type PublicSearchSort,
 } from '../contracts/local-search.ts'
 import type { SearchQueryPlan } from '../contracts/search-query-plan.ts'
 import type { ArticleCard } from '../contracts/public-articles.ts'
@@ -20,6 +20,7 @@ import {
 
 type Result = { frame: Uint8Array<ArrayBuffer>; identity: WideSearchIdentity | null }
 type CachedCorpus = WideSearchStorageOwner & { manifest: WideSearchManifest }
+type AdmissionStats = { stats: GlobalCorpusStats; candidates: Set<number> }
 type CachedRanking = {
   corpus: CachedCorpus
   normalizedQuery: string
@@ -68,6 +69,7 @@ async function rankPages(
   sort: PublicSearchSort,
   manifest: WideSearchManifest,
   scan: ScanPages,
+  admission?: AdmissionStats,
 ) {
   // Reserve scratch from the bytes left after retaining the entire pinned corpus.
   const prefixWeights = allocateSinglePrefixWeights(plan, manifest.documentCount,
@@ -84,11 +86,12 @@ async function rankPages(
   }
 
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
-  const stats = createGlobalCorpusStats()
+  const stats = admission?.stats ?? createGlobalCorpusStats()
   // Only filter when the corpus exceeds the verified cache. Smaller corpora can reuse
   // both cached pages and the single-prefix scratch in the original manifest order.
-  const candidates = manifest.byteCount > maxVerifiedPageCacheBytes ? new Set<number>() : undefined
-  await scan((bytes, page) => {
+  const candidates = admission?.candidates ??
+    (manifest.byteCount > maxVerifiedPageCacheBytes ? new Set<number>() : undefined)
+  if (!admission) await scan((bytes, page) => {
     const hasRows = accumulateGlobalCorpusStats(bytes, plan, stats, weightsFor(page))
     if (hasRows) candidates?.add(page.number)
   })
@@ -237,7 +240,10 @@ export function createWideSearch() {
       if (!reuseVerified) retainedVerified = undefined
       const { scan, rememberVerifiedPage } = createWideSearchReader(storage, owner, windows, cache, scoring, check)
       try {
+        let admission: AdmissionStats | undefined
+        let statsFailure: { cause: unknown } | undefined
         if (!sealed && owner.layout === 'packed') {
+          const collectStats = manifest.byteCount > maxVerifiedPageCacheBytes
           const pages = manifest.pages
           const fetchCtrl = new AbortController()
           const fetchSignal = AbortSignal.any([attempt, fetchCtrl.signal])
@@ -263,6 +269,19 @@ export function createWideSearch() {
                 const bytes = await pending
                 schedulePrefetch()
                 validatePage(bytes, part)
+                // Collect Pass 1 from verified input while it is resident. A superseded
+                // query stops collecting here, while admission keeps its own lifetime.
+                if (collectStats && !scoring.aborted && !statsFailure) {
+                  check(attempt)
+                  try {
+                    admission ??= { stats: createGlobalCorpusStats(), candidates: new Set<number>() }
+                    if (accumulateGlobalCorpusStats(bytes, plan, admission.stats)) admission.candidates.add(part.number)
+                  } catch (cause) {
+                    // Keep query errors private until the generation check and seal succeed.
+                    admission = undefined
+                    statsFailure = { cause }
+                  }
+                }
                 bodies.push(bytes)
               }
               check(attempt)
@@ -279,11 +298,12 @@ export function createWideSearch() {
         }
         retained = corpus
         check(scoring)
+        if (statsFailure) throw statsFailure.cause
         const cached = ranking
         const current = cached && sameOwner(cached.corpus, corpus) && sameIdentity(cached.corpus.manifest, manifest) &&
           cached.sort === sort && cached.normalizedQuery === plan.normalizedText
           ? cached
-          : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(plan, sort, manifest, scan) }
+          : { corpus, normalizedQuery: plan.normalizedText, sort, positions: await rankPages(plan, sort, manifest, scan, admission) }
         ranking = current
         const frame = await readResults(current.positions, page, size, scan)
         check(scoring)
