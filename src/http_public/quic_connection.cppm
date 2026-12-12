@@ -245,8 +245,15 @@ public:
         std::span<const std::uint8_t> data_prefix,
         std::span<const std::uint8_t> data_body,
         std::size_t send_high_water);
-    [[nodiscard]] std::size_t stream_send_buffered(std::uint64_t stream_id) const noexcept;
-    [[nodiscard]] std::size_t stream_send_room(std::uint64_t stream_id) const noexcept;
+    // Unsent data and space for new writes differ while packets await ACK.
+    struct StreamSendWindow { std::size_t buffered; std::size_t room; };
+    [[nodiscard]] StreamSendWindow stream_send_window(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] std::size_t stream_send_buffered(std::uint64_t stream_id) const noexcept {
+        return stream_send_window(stream_id).buffered;
+    }
+    [[nodiscard]] std::size_t stream_send_room(std::uint64_t stream_id) const noexcept {
+        return stream_send_window(stream_id).room;
+    }
     [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] std::size_t allocated_stream_slots() const noexcept { return stream_slots_.size(); }
     [[nodiscard]] std::size_t read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin);

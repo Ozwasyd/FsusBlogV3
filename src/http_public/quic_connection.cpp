@@ -2121,16 +2121,12 @@ QuicConnection::InlineH3WriteResult QuicConnection::write_h3_response_inline(
     return st->tx_fin_queued ? InlineH3WriteResult::Complete : InlineH3WriteResult::HeadersOnly;
 }
 
-std::size_t QuicConnection::stream_send_buffered(std::uint64_t stream_id) const noexcept {
+QuicConnection::StreamSendWindow QuicConnection::stream_send_window(std::uint64_t stream_id) const noexcept {
     const auto* st = find_stream(stream_id);
-    if (!st) return 0;
+    if (!st) return {};
     const std::uint64_t end = st->tx_ack_base_off + st->tx_buf.size();
-    return (end > st->tx_next_off) ? static_cast<std::size_t>(end - st->tx_next_off) : 0;
-}
-
-std::size_t QuicConnection::stream_send_room(std::uint64_t stream_id) const noexcept {
-    const auto* st = find_stream(stream_id);
-    return st && st->accepts_writes() ? st->send_room() : 0;
+    const auto buffered = end > st->tx_next_off ? static_cast<std::size_t>(end - st->tx_next_off) : 0;
+    return {buffered, st->accepts_writes() ? st->send_room() : 0};
 }
 
 bool QuicConnection::stream_can_send_more(std::uint64_t stream_id) const noexcept {
