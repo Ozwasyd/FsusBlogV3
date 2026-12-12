@@ -1572,7 +1572,7 @@ void test_http3_critical_streams() {
     }
 }
 
-void test_http3_response_room() {
+void run_http3_response_room(bool file) {
     using namespace http3;
     using namespace quic;
     constexpr auto cap = QuicConnection::MaxStreamSendBuffer;
@@ -1595,15 +1595,35 @@ void test_http3_response_room() {
         waiting = id;
         return std::nullopt;
     };
-    const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now, dispatch) && !srv.is_draining(); };
+    constexpr std::uint64_t file_base = 37;
+    std::size_t requested = 0;
+    std::shared_ptr<ServerConnection::FileRead> pending;
+    const ServerConnection::FileReader reader = [&](std::uint64_t id, const auto& fd,
+                                                     std::uint64_t offset, std::size_t length) {
+        require(file && waiting == id && !pending && offset == file_base + requested &&
+                length && length <= cap - requested, "Issue one contiguous file window within the body");
+        pending = std::make_shared<ServerConnection::FileRead>();
+        pending->length = length;
+        pending->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
+        pending->received = fd->pread_exact({pending->bytes.get(), length}, offset);
+        requested += length;
+        return pending;
+    };
+    const auto publish = [&] {
+        require(!pending->cancel.stop_requested() && srv.complete_file_read(*waiting, pending),
+                "Publish the completed read on a later turn");
+        pending.reset();
+    };
+    const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now, dispatch, {}, reader) && !srv.is_draining(); };
     const auto to_client = [&](auto dg) { return cli.on_datagram(dg, now) && !cli.is_draining(); };
     const auto exchange = [&](int turns) {
         for (int i = 0; i < turns; ++i) {
+            if (pending) publish();
             cli.on_timeout(now);
             cli.poll_transmit(now, to_server, 64);
             now += 500'000;
-            srv.on_timeout(now);
-            srv.poll_transmit(now, to_client, 64);
+            srv.on_timeout(now, reader);
+            srv.poll_transmit(now, to_client, 64, reader);
             now += 500'000;
         }
     };
@@ -1613,8 +1633,23 @@ void test_http3_response_room() {
     require(cli.poll_transmit(now, to_server, 8) && waiting == sid, "Defer the response");
     auto body = std::make_shared<std::vector<std::uint8_t>>(cap);
     for (std::size_t i = 0; i < cap; ++i) (*body)[i] = static_cast<std::uint8_t>(i * 57 + i / 347);
-    require(srv.complete(sid, http::Response::aeds_shared(body, std::span(*body))) &&
-            srv.has_responding_streams(), "Queue response HEADERS");
+    http::Response response;
+    if (file) {
+        response.sendfile_fd = sys::FileFd::create_unlinked_temp();
+        response.sendfile_fd.pwrite_all(*body, file_base);
+        response.sendfile_offset = file_base;
+        response.sendfile_length = body->size();
+    } else {
+        response = http::Response::aeds_shared(body, std::span(*body));
+    }
+    require(srv.complete(sid, std::move(response)) && srv.has_responding_streams(), "Queue response HEADERS");
+    const auto queue = [&] {
+        const auto frames = srv.pump(now, reader);
+        if (!pending) return frames;
+        require(!frames, "Do not queue DATA before read completion");
+        publish();
+        return srv.pump(now, reader);
+    };
 
     // Keep one hole in the sender's ACKed stream prefix. Delay the first
     // packet of each flight until the following packets' ACK declares it
@@ -1641,24 +1676,29 @@ void test_http3_response_room() {
     // Advance HTTP/3 separately from QUIC to observe the final frame boundary.
     for (std::size_t i = 0; i < cap / chunk - 1; ++i) {
         drain();
-        require(srv.pump(now) == 1, "Queue one full DATA frame");
+        require(queue() == 1, "Queue one full DATA frame");
     }
     drain();
     constexpr auto header = varint_encoded_len(frame_type::Data) + varint_encoded_len(chunk);
     const auto window = tx.stream_send_window(sid);
     require(window.room > header && window.room < chunk && window.buffered < ServerConnection::StreamSendHighWater,
             "Sent bytes and frame headers leave less than one DATA frame of actual room");
-    require(srv.pump(now) == 1 && tx.stream_send_room(sid) <= header && !srv.pump(now) &&
-            srv.has_responding_streams() && srv.active_stream_count() == 1 &&
+    require(queue() == 1 && tx.stream_send_room(sid) <= header && !srv.pump(now, reader) &&
+            !pending && requested < cap && srv.has_responding_streams() && srv.active_stream_count() == 1 &&
             !srv.take_streams_completed_delta(), "A short final write cannot retire the response");
 
     exchange(128);
     const auto* view = cli.response(sid);
     require(cli.is_established() && srv.is_established() && view && view->complete && !view->reset &&
             view->status == 200 && view->body == *body && srv.take_streams_completed_delta() == 1 &&
-            !srv.active_stream_count() &&
+            !pending && requested == (file ? cap : 0) && !srv.active_stream_count() &&
             !srv.has_responding_streams() && cli.release_response(sid),
             "Acknowledging the prefix frees room for the complete response through FIN");
+}
+
+void test_http3_response_room() {
+    run_http3_response_room(false);
+    run_http3_response_room(true);
 }
 
 void test_http3_recovered_response() {
@@ -1813,6 +1853,7 @@ void test_http3_fragmented_upload() {
     const auto initial = ConnectionId::from_span(as_bytes("upload02")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("upload03")).value();
     QuicConnectionConfig cfg{};
+    cfg.max_concurrent_bidi_streams = 128;
     cfg.role = QuicRole::Client;
     ClientConnection cli(cfg, client_id, initial, now);
     cfg.role = QuicRole::Server;
@@ -1943,7 +1984,7 @@ void test_http3_fragmented_upload() {
     // between them. Each body needs one full DATA frame and a short tail.
     (void)srv.take_streams_completed_delta();
     constexpr auto chunk = ServerConnection::OutboundDataFrameChunk;
-    for (std::size_t width : {2u, 3u}) {
+    for (std::size_t width : {2u, 3u, 65u}) {
         std::vector<std::uint64_t> ids;
         std::vector<std::weak_ptr<http::OwnedBody>> owners;
         for (std::size_t i = 0; i < width; ++i) ids.push_back(post(chunk + i + 1));
@@ -1956,17 +1997,27 @@ void test_http3_fragmented_upload() {
                     "Publish a shared echo response for each worker");
         }
         workers.clear();
-        require(srv.pump(now) == width && srv.take_streams_completed_delta() == 0 &&
-                srv.active_stream_count() == width, "Only one DATA frame per ready stream in a sweep");
+        const auto first = std::min(width, 64uz);
+        require(srv.pump(now) == first && srv.take_streams_completed_delta() == 0 &&
+                srv.active_stream_count() == width, "Start at most 64 distinct responses per sweep");
         for (std::size_t i = 0; i < width; ++i) {
-            require(!owners[i].expired() && srv.quic().stream_send_buffered(ids[i]) > chunk,
-                    "Every response starts and keeps its owner until the final DATA frame");
+            require(!owners[i].expired() && (srv.quic().stream_send_buffered(ids[i]) > chunk) == (i < first),
+                    "Only the first group starts DATA and all owners remain live");
         }
-        require(srv.pump(now) == width && srv.take_streams_completed_delta() == width &&
+        if (width > first) {
+            // The next sweep first reaches the previously skipped stream,
+            // leaving room for only 63 tails. Two responses still need their tails.
+            require(srv.pump(now) == first && srv.take_streams_completed_delta() == first - 1 &&
+                    srv.active_stream_count() == 2 && srv.quic().stream_send_buffered(ids.back()) > chunk &&
+                    !owners[first - 1].expired() && !owners.back().expired(),
+                    "Resume after a capped sweep without skipping the last response");
+        }
+        const auto tails = width > first ? 2 : width;
+        require(srv.pump(now) == tails && srv.take_streams_completed_delta() == tails &&
                 !srv.active_stream_count() && !srv.has_responding_streams() &&
                 std::ranges::all_of(owners, [](const auto& owner) { return owner.expired(); }),
                 "Every short tail queues FIN and releases its owner exactly once");
-        pump(64);
+        pump(128);
         for (std::size_t i = 0; i < width; ++i) {
             const auto* response = cli.response(ids[i]);
             require(response && response->complete && response->status == 200 &&
