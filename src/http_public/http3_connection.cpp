@@ -1191,7 +1191,14 @@ void ClientConnection::ensure_local_uni_streams() {
 }
 
 bool ClientConnection::on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns) {
-    if (!quic_.on_datagram(datagram, now_ns)) return false;
+    return quic_.on_datagram(datagram, now_ns) && finish_datagram();
+}
+
+bool ClientConnection::on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns) {
+    return quic_.on_datagram_inplace(datagram, now_ns) && finish_datagram();
+}
+
+bool ClientConnection::finish_datagram() {
     ensure_local_uni_streams();
     process_events();
     return !quic_.is_closed();

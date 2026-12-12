@@ -302,6 +302,8 @@ public:
                      std::int64_t now_ns);
 
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns);
+    // The caller owns the receive slot. QUIC may unprotect the packet in place.
+    [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
     std::size_t poll_transmit(std::int64_t now_ns,
                               quic::QuicConnection::DatagramSinkRef sink,
                               std::size_t max_datagrams = 64);
@@ -359,6 +361,7 @@ private:
     std::vector<quic::QuicStreamEvent> events_scratch_;
 
     void ensure_local_uni_streams();
+    [[nodiscard]] bool finish_datagram();
     void process_events();
 };
 

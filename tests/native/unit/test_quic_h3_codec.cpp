@@ -1570,13 +1570,17 @@ void test_http3_recovered_response() {
     cfg.role = QuicRole::Server;
     cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
     QuicConnection srv(cfg, server_id, initial, client_id, now);
+    std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+    const auto acquire = [&] { return std::span(packet); };
     const auto pump = [&](int turns) {
         for (int i = 0; i < turns; ++i) {
             cli.on_timeout(now);
             srv.on_timeout(now);
             cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); }, 64);
             now += 500'000;
-            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            srv.poll_transmit_direct(now, acquire, [&](std::size_t n) {
+                return cli.on_datagram_inplace(std::span(packet).first(n), now);
+            }, 64);
             now += 500'000;
         }
     };
