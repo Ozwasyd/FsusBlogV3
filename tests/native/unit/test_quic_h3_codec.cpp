@@ -803,6 +803,13 @@ void test_stream_writes() {
                 std::ranges::equal(bytes, as_bytes(expected)), "Stream parts arrive in order with one final offset");
     };
     const auto prefix = as_bytes("H"), block = as_bytes("123"), data = as_bytes("D"), body = as_bytes("abc");
+    const auto hinted = open();
+    require(srv.write_stream_pair(hinted, prefix, block, false, std::numeric_limits<std::size_t>::max() - 4) == 4,
+            "A capacity hint cannot overflow or inflate the accepted prefix");
+    const auto window = srv.stream_send_window(hinted);
+    require(window.buffered == 4 && window.room == QuicConnection::MaxStreamSendBuffer - 4 &&
+            srv.write_stream_pair(hinted, data, body, true) == 4, "Reservation leaves the tail unqueued");
+    deliver(hinted, "H123Dabc");
     const auto sid = open();
     require(srv.write_h3_response_inline(sid, prefix, block, false, data, body, 5) == Result::Complete,
             "One byte below high water allows the complete DATA frame");
@@ -1647,8 +1654,9 @@ void test_http3_response_room() {
 
     exchange(128);
     const auto* view = cli.response(sid);
-    require(view && view->complete && !view->reset && view->status == 200 && view->body == *body &&
-            srv.take_streams_completed_delta() == 1 && !srv.active_stream_count() &&
+    require(cli.is_established() && srv.is_established() && view && view->complete && !view->reset &&
+            view->status == 200 && view->body == *body && srv.take_streams_completed_delta() == 1 &&
+            !srv.active_stream_count() &&
             !srv.has_responding_streams() && cli.release_response(sid),
             "Acknowledging the prefix frees room for the complete response through FIN");
 }

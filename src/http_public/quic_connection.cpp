@@ -2065,7 +2065,8 @@ std::size_t QuicConnection::write_stream_pair(
     std::uint64_t stream_id,
     std::span<const std::uint8_t> head,
     std::span<const std::uint8_t> body,
-    bool fin) {
+    bool fin,
+    std::size_t reserve_tail) {
     auto* st = find_stream(stream_id);
     if (!st || !st->accepts_writes()) return 0;
     st->trim_sent_prefix();
@@ -2073,8 +2074,10 @@ std::size_t QuicConnection::write_stream_pair(
     const auto take_head = std::min(head.size(), room);
     const auto take_body = std::min(body.size(), room - take_head);
     const auto take = take_head + take_body;
-    if (take_body) st->tx_buf.append_parts(head.first(take_head), body.first(take_body));
-    else if (take_head) st->tx_buf.append(head.first(take_head));
+    if (take_body) {
+        const auto extra = fin ? 0 : std::min({room - take, reserve_tail, MaxSendReserveHint});
+        st->tx_buf.append_parts(head.first(take_head), body.first(take_body), {}, {}, extra);
+    } else if (take_head) st->tx_buf.append(head.first(take_head));
     if (fin && take_head == head.size() && take_body == body.size()) st->tx_fin_queued = true;
     if (take || st->tx_fin_queued) mark_stream_tx_ready(*st);
     return take;

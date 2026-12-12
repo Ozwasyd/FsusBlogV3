@@ -231,11 +231,14 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> open_local_bidi_stream();
     [[nodiscard]] std::optional<std::uint64_t> open_local_uni_stream();
     [[nodiscard]] std::size_t write_stream(std::uint64_t stream_id, std::span<const std::uint8_t> data, bool fin = false);
+    // reserve_tail is an allocation hint for the next writes. It cannot
+    // queue bytes, consume flow credit or change the accepted prefix.
     [[nodiscard]] std::size_t write_stream_pair(
         std::uint64_t stream_id,
         std::span<const std::uint8_t> head,
         std::span<const std::uint8_t> body,
-        bool fin = false);
+        bool fin = false,
+        std::size_t reserve_tail = 0);
     // Fused single-lookup HTTP/3 HEADERS + optional inline DATA+FIN emitter (replaces 4 find_stream calls with 1).
     [[nodiscard]] InlineH3WriteResult write_h3_response_inline(
         std::uint64_t stream_id,
@@ -340,6 +343,7 @@ private:
     };
 
     static constexpr std::size_t RetainedSendBytes = 32 * 1024;
+    static constexpr std::size_t MaxSendReserveHint = 256 * 1024;
 
     struct ByteQueue {
         std::vector<std::uint8_t> buf;
@@ -371,15 +375,16 @@ private:
         }
 
         // Each part has already been bounded against the remaining send
-        // budget. Reserve once and construct bytes directly from each span.
+        // budget. Only use the tail hint when growth is already necessary.
         void append_parts(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b,
-                          std::span<const std::uint8_t> c = {}, std::span<const std::uint8_t> d = {}) {
+                          std::span<const std::uint8_t> c = {}, std::span<const std::uint8_t> d = {},
+                          std::size_t reserve_tail = 0) {
             compact_if_needed();
             const auto total = a.size() + b.size() + c.size() + d.size();
             if (total > buf.capacity() - buf.size()) {
                 auto growth = buf.capacity() * 2;
                 if (buf.empty()) growth = std::min(growth, RetainedSendBytes);
-                buf.reserve(std::max(growth, buf.size() + total));
+                buf.reserve(std::max(growth, buf.size() + total + reserve_tail));
             }
             const auto add = [this](std::span<const std::uint8_t> part) {
                 if (!part.empty()) buf.insert(buf.end(), part.data(), part.data() + part.size());

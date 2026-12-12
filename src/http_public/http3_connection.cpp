@@ -976,13 +976,20 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
 
     static_assert(quic::varint_encoded_len(frame_type::Data) == 1);
     constexpr auto max_prefix = 1 + quic::varint_encoded_len(OutboundDataFrameChunk);
-    const auto queue_data = [&](std::uint64_t sid, std::span<const std::uint8_t> bytes, bool final) {
+    const auto queue_data = [&](std::uint64_t sid, std::span<const std::uint8_t> bytes, bool final,
+                                std::size_t following) {
         std::array<std::uint8_t, max_prefix> prefix;
         prefix[0] = frame_type::Data;
         const auto len = quic::write_varint(prefix.data() + 1, prefix.size() - 1, bytes.size());
         if (len) {
             const auto header = std::span(prefix).first(1 + len);
-            if (quic_.write_stream_pair(sid, header, bytes, final) == header.size() + bytes.size()) return true;
+            // Reserve for an already available tail that fits within one
+            // high-water window. Each DATA frame still gets its own turn.
+            static_assert(OutboundDataFrameChunk <= StreamSendHighWater);
+            constexpr auto limit = StreamSendHighWater - OutboundDataFrameChunk;
+            const auto extra = following && following <= limit
+                ? following + ((following + OutboundDataFrameChunk - 1) / OutboundDataFrameChunk) * max_prefix : 0;
+            if (quic_.write_stream_pair(sid, header, bytes, final, extra) == header.size() + bytes.size()) return true;
         }
         quic_.reset_stream(sid, h3_error::InternalError);
         mark_finished(sid);
@@ -1079,7 +1086,13 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
             const std::size_t actual = payload_span.size();
             const bool is_final = (st.body_sent + actual >= file.length);
 
-            if (!queue_data(sid, payload_span, is_final)) continue;
+            // A partially admitted read can give the buffer an irregular
+            // capacity that then doubles throughout a long transfer. Only
+            // anticipate the final suffix or a full initial window.
+            const auto available = file.read ? file.read->received - file.read_sent : actual;
+            const auto ready = available == remaining || (!st.body_sent && available == StreamSendHighWater)
+                ? available - actual : 0;
+            if (!queue_data(sid, payload_span, is_final, ready)) continue;
             if (file.read) {
                 file.read_sent += actual;
                 if (file.read_sent == file.read->received) {
@@ -1114,7 +1127,7 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
             if (chunk == 0) continue;
             const bool is_final = (st.body_sent + chunk >= mem.size());
 
-            if (!queue_data(sid, mem.subspan(st.body_sent, chunk), is_final)) continue;
+            if (!queue_data(sid, mem.subspan(st.body_sent, chunk), is_final, remaining - chunk)) continue;
             st.body_sent += chunk;
             ++frames_written;
             if (is_final) {
