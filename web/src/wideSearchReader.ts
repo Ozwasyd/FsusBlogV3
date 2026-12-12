@@ -7,7 +7,7 @@ export type CorpusWindow = Readonly<{ parts: readonly WideSearchPage[]; length: 
 export type VerifiedPageCache = { pages: Map<number, Uint8Array<ArrayBuffer>>; bytes: number }
 export type ScanPages = (
   visit: (bytes: Uint8Array<ArrayBuffer>, page: WideSearchPage) => void,
-  wanted?: ReadonlyMap<number, unknown>,
+  wanted?: ReadonlyMap<number, unknown> | ReadonlySet<number>,
 ) => Promise<void>
 
 export function createWideSearchReader(

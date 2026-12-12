@@ -1389,13 +1389,16 @@ function shortPrefixWeights(
   return weights;
 }
 
-/** Pass 1 helper: accumulate exact corpus-wide document count, document lengths, and global DFs across pages. */
+/**
+ * Always accumulate the full page. Return whether Pass 2 could have any candidate rows.
+ * Keep in sync with the two sources of rows in scoreAdmittedCorpusPageGlobal.
+ */
 export function accumulateGlobalCorpusStats(
   payload: Uint8Array,
   plan: SearchQueryPlan,
   stats: GlobalCorpusStats,
   prefixWeights?: Float64Array<ArrayBuffer>,
-): void {
+): boolean {
   // Zero-copy JS ByteView scan directly on shardBytes: avoids copying every multi-MB shard into Wasm
   // linear memory in Pass 1 (only ~docCount u32 reads + ~hashes.length binary searches = ~2 us vs ~1 ms memcpy!).
   const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
@@ -1403,17 +1406,21 @@ export function accumulateGlobalCorpusStats(
   const b = openBytes(shardBytes);
   const header = readShardHeader(b);
   const { termCount, docCount, termAt, docAt, postingAt } = header;
-  if (docCount === 0) return;
+  if (docCount === 0) return false;
   stats.totalDocs += docCount;
   let pageDocLength = 0;
   for (let row = 0; row < docCount; row++) {
     pageDocLength += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
   }
   stats.totalDocLength += pageDocLength;
+  let hasRows = false;
   for (let i = 0; i < hashes.length; i++) {
     const hash = hashes[i];
     const df = exactDocumentFrequency(b, termAt, termCount, postingAt, hash);
-    if (df > 0) stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);
+    if (df > 0) {
+      hasRows = true;
+      stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);
+    }
   }
   if (shortPrefixes.length > 0) {
     const weights = shortPrefixWeights(b, header, shortPrefixes, prefixWeights);
@@ -1422,9 +1429,13 @@ export function accumulateGlobalCorpusStats(
       let count = 0;
       const base = i * docCount;
       for (let row = 0; row < docCount; row++) if (weights[base + row] > 0) count++;
-      if (count > 0) stats.shortPrefixDfs.set(prefix, (stats.shortPrefixDfs.get(prefix) ?? 0) + count);
+      if (count > 0) {
+        hasRows = true;
+        stats.shortPrefixDfs.set(prefix, (stats.shortPrefixDfs.get(prefix) ?? 0) + count);
+      }
     }
   }
+  return hasRows;
 }
 
 export function createGlobalCorpusStats(): GlobalCorpusStats {

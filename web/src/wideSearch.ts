@@ -85,7 +85,13 @@ async function rankPages(
 
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
   const stats = createGlobalCorpusStats()
-  await scan((bytes, page) => accumulateGlobalCorpusStats(bytes, plan, stats, weightsFor(page)))
+  // Only filter when the corpus exceeds the verified cache. Smaller corpora can reuse
+  // both cached pages and the single-prefix scratch in the original manifest order.
+  const candidates = manifest.byteCount > maxVerifiedPageCacheBytes ? new Set<number>() : undefined
+  await scan((bytes, page) => {
+    const hasRows = accumulateGlobalCorpusStats(bytes, plan, stats, weightsFor(page))
+    if (hasRows) candidates?.add(page.number)
+  })
   finalizeGlobalCorpusStats(stats)
 
   // Pass 2: concept-aware scoring using global statistics
@@ -102,7 +108,7 @@ async function rankPages(
         tier: hit.tier ?? 0,
       })
     }
-  })
+  }, candidates?.size === manifest.pages.length ? undefined : candidates)
   const ordered = selectGlobalTieredHits(hits, plan, sort)
   const positions = new Uint32Array(ordered.length)
   for (let i = 0; i < ordered.length; i++) positions[i] = ordered[i].position

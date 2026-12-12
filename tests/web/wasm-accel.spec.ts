@@ -527,6 +527,37 @@ test('Wasm FSPK page scorer & posting extractor match canonical JS queryCorpusPa
   assert.throws(() => scoreAdmittedCorpusPageGlobal(corrupt, plan, stats), ProtocolError)
 })
 
+test('Global statistics flag all possible scoring pages while counting every document', () => {
+  function shard(id: number, terms: string[], title = 'Guide') {
+    return buildSyntheticFspkPage([{ id, title, summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }],
+      terms.map((term, pos) => ({
+        hash: hashTerm32(term), idf: 1,
+        postings: [{ docId: id, titleBucket: 0, metaBucket: 0, bodyBucket: 1,
+          positions: [{ pos, width: term === '中文' ? 2 : 1, field: 4 }] }],
+      })))
+  }
+  const pages = [shard(1, ['alpha', 'beta']), shard(2, [], 'Alpine'), shard(3, ['gamma']),
+    shard(4, ['中文']), shard(5, ['the']), buildSyntheticFspkPage([], [])]
+  for (const page of pages) validateCorpusPage(page)
+  const cases: [string, number[]][] = [
+    ['"alpha beta"', [1]], ['alpha beta gamma', [1, 3]], ['al', [2]], ['中文', [4]], ['the', [5]], ['omega', []],
+  ]
+  for (const [query, expected] of cases) {
+    const plan = planLocalSearchQuery(query)
+    const stats = createGlobalCorpusStats()
+    const candidates = pages.map(page => accumulateGlobalCorpusStats(page, plan, stats))
+    finalizeGlobalCorpusStats(stats)
+    assert.equal(stats.totalDocs, 5)
+    assert.equal(stats.totalDocLength, 500)
+    assert.deepEqual(candidates.flatMap((keep, i) => keep ? [i + 1] : []), expected, query)
+    const score = (page: Uint8Array) => scoreAdmittedCorpusPageGlobal(page, plan, stats)
+    const full = pages.flatMap(score)
+    assert.deepEqual(pages.filter((_, i) => candidates[i]).flatMap(score), full, query)
+    if (query === 'alpha beta gamma') assert.deepEqual(full.map(hit => [hit.id, hit.tier]), [[1, 1]])
+    if (query === 'al') assert.deepEqual(full.map(hit => hit.id), [2])
+  }
+})
+
 test('Global short prefixes count shared metadata and preserve mixed-script ranking across FSPK pages', () => {
   const doc = { summary: '', length: 100, views: 0, publishedAt: 1_700_000_000_000 }
   const first = buildSyntheticFspkPage([
