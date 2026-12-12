@@ -2132,7 +2132,6 @@ struct detail::UdpReceiveState {
     // A single recvmmsg entry may contain many datagrams. Keep its bytes in
     // place until all of the original datagrams have been handed to the reader.
     struct Coalesced {
-        static constexpr std::size_t Slots = UdpReceiveBatch::CoalescedSlots;
         static constexpr std::size_t Payload = 65536;
         // Stagger adjacent payload starts instead of mapping all headers to
         // the same L1 cache set on machines with 64-byte lines.
@@ -2140,7 +2139,7 @@ struct detail::UdpReceiveState {
         struct Control {
             alignas(cmsghdr) unsigned char storage[CMSG_SPACE(sizeof(int))];
         };
-        Control control[Slots];
+        Control control[MaxBatch];
         std::unique_ptr<std::uint8_t[]> storage;
         int fd = -1;
         std::size_t capacity = 0;
@@ -2211,14 +2210,15 @@ struct detail::UdpReceiveState {
         if (fd < 0 || !count) return false;
         std::unique_ptr<Coalesced> next(new (std::nothrow) Coalesced);
         if (!next) return false;
-        const auto slots = std::min(count, Coalesced::Slots);
         next->capacity = iovs[0].iov_len;
         next->fd = fd;
-        next->storage.reset(new (std::nothrow) std::uint8_t[Coalesced::Stride * slots]);
+        // Keep the ordinary receive width even on a GRO socket. A short
+        // raw batch would force extra ACKs for unsegmented traffic.
+        next->storage.reset(new (std::nothrow) std::uint8_t[Coalesced::Stride * count]);
         if (!next->storage) return false;
         const int on = 1;
         if (::setsockopt(fd, SOL_UDP, UDP_GRO, &on, sizeof(on)) != 0) return false;
-        for (std::size_t i = 0; i < slots; ++i) {
+        for (std::size_t i = 0; i < count; ++i) {
             iovs[i] = {next->storage.get() + i * Coalesced::Stride, Coalesced::Payload};
             msgs[i].msg_hdr.msg_control = next->control[i].storage;
             msgs[i].msg_hdr.msg_controllen = sizeof(next->control[i].storage);
@@ -2238,7 +2238,6 @@ struct detail::UdpReceiveState {
         return false;
 #endif
     }
-
 
     UdpReceiveState(std::span<std::uint8_t* const> bufs, std::size_t capacity) noexcept
         : count(capacity ? std::min(bufs.size(), MaxBatch) : 0) {
@@ -2260,7 +2259,7 @@ struct detail::UdpReceiveState {
 
     std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept {
         would_block = false;
-        auto limit = std::min(count, meta.size());
+        const auto limit = std::min(count, meta.size());
         if (!limit) return 0;
 #if defined(__linux__) && defined(MSG_WAITFORONE)
 #if defined(UDP_GRO) && defined(SOL_UDP)
@@ -2268,7 +2267,6 @@ struct detail::UdpReceiveState {
             if (fd != gro->fd) return 0;
             meta = meta.first(limit);
             if (buffered()) return gro->drain(msgs, meta);
-            limit = std::min(limit, Coalesced::Slots);
         }
 #endif
         int rc;

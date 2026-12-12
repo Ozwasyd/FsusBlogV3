@@ -5260,8 +5260,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
             std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
             sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage[0].size());
-            const auto read_limit = receiver.enable_coalescing(impl_->udp_fd)
-                ? sys::UdpReceiveBatch::CoalescedSlots : kBatch;
+            (void)receiver.enable_coalescing(impl_->udp_fd);
 
             static_assert(kBatch == sys::UdpSendBatch::Capacity);
             std::vector<std::uint8_t> tx_storage(kBatch * quic::MaxUdpDatagramBytes);
@@ -5725,7 +5724,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     flush_tx_batch();
                     if (would_block) break;
-                    if (cnt < read_limit) {
+                    if (cnt < kBatch) {
                         if (!receive_again) break;
                         retried_short_receive = true;
                     }

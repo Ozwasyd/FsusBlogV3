@@ -383,7 +383,6 @@ public:
     // must stay open and exclusive to this reader until its destruction.
     // Read from UdpPacketMeta::data, which may point into a coalesced buffer.
     // Drain buffered datagrams before waiting for more network activity.
-    static constexpr std::size_t CoalescedSlots = 8;
     [[nodiscard]] bool enable_coalescing(int fd) noexcept;
     [[nodiscard]] bool buffered() const noexcept;
     [[nodiscard]] std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept;

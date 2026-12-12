@@ -2436,48 +2436,60 @@ void test_udp_receive_batch() {
         64, 64, 64, 64, 64, 64, 64, 11, 65, 65, 17, 0, 41, 41, 41, 5, 0, 1
     };
     for (unsigned trial = 0; trial < 3; ++trial) {
-        const sys::FileFd client(sys::create_nonblocking_udp_client(false));
-        const auto value = [trial](std::size_t packet, std::size_t offset) {
-            return static_cast<std::uint8_t>(trial * 71 + packet * 17 + offset);
+        // Queue both source ports before the first receive. A batch may
+        // contain an unfinished group followed by a different peer.
+        const std::array<sys::FileFd, 2> clients{
+            sys::FileFd(sys::create_nonblocking_udp_client(false)),
+            sys::FileFd(sys::create_nonblocking_udp_client(false))
         };
-        for (std::size_t i = 0; i < lengths.size(); ++i) {
-            const auto slot = sender.acquire();
-            require(slot.size() >= lengths[i], "UDP test transmit slot available");
-            for (std::size_t j = 0; j < lengths[i]; ++j) slot[j] = value(i, j);
-            require(sender.commit(lengths[i], dst), "UDP test datagram committed");
+        const auto value = [trial](std::size_t peer, std::size_t packet, std::size_t offset) {
+            return static_cast<std::uint8_t>(trial * 71 + peer * 89 + packet * 17 + offset);
+        };
+        std::array<std::uint16_t, 2> ports;
+        for (std::size_t peer = 0; peer < clients.size(); ++peer) {
+            for (std::size_t i = 0; i < lengths.size(); ++i) {
+                const auto slot = sender.acquire();
+                require(slot.size() >= lengths[i], "UDP test transmit slot available");
+                for (std::size_t j = 0; j < lengths[i]; ++j) slot[j] = value(peer, i, j);
+                require(sender.commit(lengths[i], dst), "UDP test datagram committed");
+            }
+            require(sender.send(clients[peer].native()) == lengths.size(), "mixed UDP runs submitted");
+            ports[peer] = sys::socket_local_port(clients[peer].native());
         }
-        require(sender.send(client.native()) == lengths.size(), "mixed UDP runs submitted");
-        const auto port = sys::socket_local_port(client.native());
-        std::size_t received = 0;
+        require(ports[0] && ports[1] && ports[0] != ports[1], "independent UDP sources");
+        std::array<std::size_t, 2> received{};
         bool blocked = false;
-        for (unsigned turn = 0; received < lengths.size() && turn < 64; ++turn) {
+        const auto complete = [&] { return received[0] == lengths.size() && received[1] == lengths.size(); };
+        for (unsigned turn = 0; !complete() && turn < 96; ++turn) {
             const auto limit = 1 + (turn % packets.size());
             const auto n = receiver.receive(server.native(), std::span(packets).first(limit), blocked);
             if (!n) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            require(!blocked && n <= limit && received + n <= lengths.size(), "UDP output limit respected");
+            require(!blocked && n <= limit, "UDP output limit respected");
             for (const auto& datagram : std::span(packets).first(n)) {
-                require(datagram.peer.is_loopback && datagram.peer.port == port, "UDP source preserved across turns");
-                const auto size = lengths[received];
+                const auto peer = datagram.peer.port == ports[0] ? 0u : 1u;
+                require(datagram.peer.is_loopback && datagram.peer.port == ports[peer] && received[peer] < lengths.size(),
+                        "UDP source preserved across turns");
+                const auto index = received[peer]++;
+                const auto size = lengths[index];
                 if (size > cap) {
                     check(datagram.truncated && !datagram.data && !datagram.size, "oversized segment never exposes a prefix");
                 } else {
                     require(!datagram.truncated && datagram.size == size && (!size || datagram.data),
                             "original segment length including empty data and short final segments");
                     for (std::size_t j = 0; j < size; ++j) {
-                        require(datagram.data[j] == value(received, j), "UDP packet bytes preserved across turns");
+                        require(datagram.data[j] == value(peer, index, j), "UDP packet bytes preserved across turns");
                         datagram.data[j] = 0; // QUIC packet protection also changes its own view in place.
                     }
                 }
-                ++received;
             }
             const bool buffered = receiver.buffered();
             check(!receiver.receive(server.native(), {}, blocked) && buffered == receiver.buffered(),
                   "empty output span cannot consume a pending datagram");
         }
-        check(received == lengths.size() && !receiver.buffered() &&
+        check(complete() && !receiver.buffered() &&
               receiver.receive(server.native(), packets, blocked) == 0 && blocked,
               "UDP batch drained in order without duplicates");
     }
