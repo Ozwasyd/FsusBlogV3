@@ -1,6 +1,7 @@
 import { ProtocolError } from '../contracts/aeds.ts'
 import {
-  allocateSinglePrefixWeights, pageFrequencyBytes, summarizeAdmittedPage, type PageFrequencies,
+  accumulateGlobalCorpusStats, allocateSinglePrefixWeights, pageFrequencyBytes, summarizeAdmittedPage,
+  type GlobalCorpusStats, type PageFrequencies,
 } from '../contracts/local-search.ts'
 import type { SearchQueryPlan } from '../contracts/search-query-plan.ts'
 import type { WideSearchStorage, WideSearchStorageOwner } from './wideSearchStorage.ts'
@@ -64,15 +65,19 @@ export function createWideSearchReader(
   // verified backing reclaim space without evicting other pages or summaries.
   const weights: (Uint16Array<ArrayBuffer> | undefined)[] = []
   let scratchBytes = 0
-  function reserveWeights(plan: SearchQueryPlan, page: WideSearchPage) {
+  function collectPageStats(
+    bytes: Uint8Array<ArrayBuffer>, page: WideSearchPage, plan: SearchQueryPlan, stats: GlobalCorpusStats,
+  ) {
     if (weights[page.number - 1]) throw new ProtocolError('Duplicate wide search weight page')
     const available = maxVerifiedPageCacheBytes - cache.bytes - scratchBytes
     const view = allocateSinglePrefixWeights(plan, page.documentCount, available)
-    if (view) {
+    const matches = accumulateGlobalCorpusStats(bytes, plan, stats, view)
+    // Large corpora score only candidate pages. Leave room for later matches.
+    if (view && (matches || !cache.frequencies)) {
       weights[page.number - 1] = view
       scratchBytes += view.byteLength
     }
-    return view
+    return matches
   }
 
   function weightsFor(page: WideSearchPage) {
@@ -157,5 +162,5 @@ export function createWideSearchReader(
       rememberVerifiedWindow(window, missing, loaded)
     }
   }
-  return { scan, rememberVerifiedWindow, reserveWeights, weightsFor }
+  return { scan, rememberVerifiedWindow, collectPageStats, weightsFor }
 }

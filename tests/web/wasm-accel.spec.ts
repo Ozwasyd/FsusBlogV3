@@ -639,7 +639,7 @@ test('A partial page-frequency cache charges each backing once and leaves a comp
   cache.bytes = maxVerifiedPageCacheBytes - cost - 2 // Space for one summary and one packed weight.
   const signal = new AbortController().signal
   let damaged = false
-  const { scan, reserveWeights, weightsFor } = createWideSearchReader({
+  const { scan, collectPageStats, weightsFor } = createWideSearchReader({
     async readWindow(_owner, _window, parts) {
       const copy = new Uint8Array(bytes)
       if (damaged) copy[8] ^= 1
@@ -648,22 +648,33 @@ test('A partial page-frequency cache charges each backing once and leaves a comp
   }, { layout: 'packed', owner: 'bounded' }, [window], cache, signal, signal => signal.throwIfAborted())
   const plan = planLocalSearchQuery('wi')
   const [first, last] = window.parts
-  assert.equal(reserveWeights(planLocalSearchQuery('wide'), first), undefined)
-  assert.equal(reserveWeights(planLocalSearchQuery('wi ab'), first), undefined)
+  for (const query of ['wide', 'wi ab', 'zz']) {
+    const stats = createGlobalCorpusStats()
+    const found = collectPageStats(source[0], first, planLocalSearchQuery(query), stats)
+    assert.equal(found, query !== 'zz')
+    assert.equal(stats.totalDocs, 1)
+    assert.equal(weightsFor(first), undefined)
+  }
   const seen: number[] = []
+  const stats = createGlobalCorpusStats()
   await scan((bytes, part) => {
     seen.push(part.number)
-    const view = reserveWeights(plan, part)
+    assert.equal(collectPageStats(bytes, part, plan, stats), true)
+    const view = weightsFor(part)
     assert.equal(view?.byteLength, 2)
-    if (part === first) assert.throws(() => reserveWeights(plan, first), /Duplicate wide search weight page/)
-    accumulateGlobalCorpusStats(bytes, plan, createGlobalCorpusStats(), view)
-    assert.equal(weightsFor(part)?.[0], 0x0400)
+    assert.equal(view?.[0], 0x0400)
+    if (part === first) {
+      assert.throws(() => collectPageStats(bytes, first, plan, stats), /Duplicate wide search weight page/)
+    }
   })
+  assert.equal(stats.totalDocs, 2)
+  assert.equal(stats.shortPrefixDfs.get('wi'), 2)
   assert.deepEqual(seen, [1, 2])
   // Five bytes of frequencies displace the last two bytes of scratch.
   assert.equal(weightsFor(first)?.[0], 0x0400)
   assert.equal(weightsFor(last), undefined)
-  assert.equal(reserveWeights(plan, last), undefined)
+  assert.equal(collectPageStats(source[1], last, plan, createGlobalCorpusStats()), true)
+  assert.equal(weightsFor(last), undefined)
   assert.equal(cache.pages.size, 0)
   assert.deepEqual([...cache.frequencies!.pages.keys()], [1])
   assert.equal(cache.bytes, maxVerifiedPageCacheBytes - 2)

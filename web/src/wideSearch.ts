@@ -1,6 +1,6 @@
 import { ApiError, ProtocolError } from '../contracts/aeds.ts'
 import {
-  accumulateGlobalCorpusStats, accumulatePageFrequencies, createGlobalCorpusStats,
+  accumulatePageFrequencies, createGlobalCorpusStats,
   decodeCorpusDocuments, encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, scoreAdmittedCorpusPageGlobal,
   selectGlobalTieredHits, validateCorpusPage, type GlobalCorpusStats, type PageFrequencies, type PublicSearchSort,
 } from '../contracts/local-search.ts'
@@ -73,7 +73,7 @@ async function rankPages(
   admission?: AdmissionStats,
   frequencies?: ReadonlyMap<number, PageFrequencies>,
 ) {
-  const { scan, reserveWeights, weightsFor } = reader
+  const { scan, collectPageStats, weightsFor } = reader
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
   const stats = admission?.stats ?? createGlobalCorpusStats()
   // Only filter when the corpus exceeds the verified cache.
@@ -91,8 +91,7 @@ async function rankPages(
       }
     }
     await scan((bytes, page) => {
-      const hasRows = accumulateGlobalCorpusStats(bytes, plan, stats, reserveWeights(plan, page))
-      if (hasRows) candidates?.add(page.number)
+      if (collectPageStats(bytes, page, plan, stats)) candidates?.add(page.number)
     }, pending?.size === manifest.pages.length ? undefined : pending)
   }
   finalizeGlobalCorpusStats(stats)
@@ -273,10 +272,7 @@ export function createWideSearch() {
                   check(attempt)
                   try {
                     admission ??= { stats: createGlobalCorpusStats(), candidates: new Set<number>() }
-                    const weights = reader.reserveWeights(plan, part)
-                    if (accumulateGlobalCorpusStats(bytes, plan, admission.stats, weights)) {
-                      admission.candidates.add(part.number)
-                    }
+                    if (reader.collectPageStats(bytes, part, plan, admission.stats)) admission.candidates.add(part.number)
                   } catch (cause) {
                     // Keep query errors private until the generation check and seal succeed.
                     admission = undefined
