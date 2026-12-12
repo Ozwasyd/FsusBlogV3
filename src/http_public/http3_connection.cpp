@@ -1359,70 +1359,80 @@ void ClientConnection::process_events() {
             cs.view.reset_error_code = ev.peer_error_code;
             continue;
         }
-        // A single recovered event can deliver the entire outstanding
-        // receive window. Do not publish FIN after just a partial drain.
-        bool fin = false;
-        (void)quic_.read_stream(ev.stream_id, cs.rx_buf, quic::QuicConnection::MaxStreamRecvWindow, fin);
-        while (cs.rx_off < cs.rx_buf.size()) {
-            if (cs.frame_phase == 0) {
-                const auto rem = std::span(cs.rx_buf).subspan(cs.rx_off);
-                std::uint64_t ft = 0, fl = 0;
-                const std::size_t n1 = decode_varint(rem, ft);
-                if (n1 == 0) break;
-                const std::size_t n2 = decode_varint(rem.subspan(n1), fl);
-                if (n2 == 0) break;
-                cs.rx_off += n1 + n2;
-                cs.frame_type = ft;
-                cs.frame_remaining = fl;
-                cs.frame_phase = (ft == frame_type::Headers || ft == frame_type::Data) ? 1 : 2;
-            }
-            if (cs.frame_phase == 2) {
-                const auto take = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(cs.rx_buf.size() - cs.rx_off, cs.frame_remaining));
-                cs.rx_off += take;
-                cs.frame_remaining -= take;
-                if (cs.frame_remaining == 0) cs.frame_phase = 0;
-                continue;
-            }
-            if (cs.frame_type == frame_type::Data) {
-                const auto take = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(cs.rx_buf.size() - cs.rx_off, cs.frame_remaining));
-                cs.view.body.insert(cs.view.body.end(),
-                                    cs.rx_buf.begin() + static_cast<std::ptrdiff_t>(cs.rx_off),
-                                    cs.rx_buf.begin() + static_cast<std::ptrdiff_t>(cs.rx_off + take));
-                cs.rx_off += take;
-                cs.frame_remaining -= take;
-                if (cs.frame_remaining == 0) cs.frame_phase = 0;
-                continue;
-            }
-            // HEADERS
-            if (cs.rx_buf.size() - cs.rx_off < cs.frame_remaining) break;
-            const auto block = std::span(cs.rx_buf).subspan(cs.rx_off, static_cast<std::size_t>(cs.frame_remaining));
-            cs.rx_off += static_cast<std::size_t>(cs.frame_remaining);
-            cs.frame_remaining = 0;
-            cs.frame_phase = 0;
-            std::vector<qpack::Header> hdrs;
-            if (qpack::decode_field_section(block, hdrs) == qpack::DecodeStatus::Ok) {
-                for (auto& h : hdrs) {
-                    if (h.name == ":status") {
-                        int code = 0;
-                        (void)std::from_chars(h.value.data(), h.value.data() + h.value.size(), code);
-                        cs.view.status = code;
-                    } else {
-                        cs.view.headers.push_back(std::move(h));
-                    }
+        // A recovered gap can deliver the whole receive window in one event.
+        // Only an incomplete frame prefix stays in QUIC until the next read.
+        if (!ev.readable && !ev.fin) continue;
+        const auto [input, fin] = quic_.peek_stream(ev.stream_id);
+        std::size_t off = 0;
+        std::uint64_t error = 0;
+        while (off < input.size()) {
+            if (cs.frame_remaining == 0) {
+                const auto rem = input.subspan(off);
+                std::uint64_t type = 0, length = 0;
+                const auto n1 = decode_varint(rem, type);
+                if (!n1) break;
+                const auto n2 = decode_varint(rem.subspan(n1), length);
+                if (!n2) break;
+                off += n1 + n2;
+                if (type == frame_type::Headers && length > qpack::MaxBlockBytes) {
+                    error = h3_error::ExcessiveLoad;
+                    break;
                 }
-                cs.view.headers_received = true;
+                cs.frame_type = type;
+                cs.frame_remaining = length;
             }
+
+            const auto take = static_cast<std::size_t>(
+                std::min<std::uint64_t>(input.size() - off, cs.frame_remaining));
+            auto part = input.subspan(off, take);
+            off += take;
+            cs.frame_remaining -= take;
+            if (cs.frame_type == frame_type::Data) {
+                cs.view.body.insert(cs.view.body.end(), part.begin(), part.end());
+                continue;
+            }
+            if (cs.frame_type != frame_type::Headers) continue;
+
+            // Return flow credit for each fragment, even when several field
+            // sections on different streams are in progress at the same time.
+            if (cs.frame_remaining || !cs.partial_headers.empty()) {
+                cs.partial_headers.insert(cs.partial_headers.end(), part.begin(), part.end());
+                if (cs.frame_remaining) break;
+                part = cs.partial_headers;
+            }
+            const auto rc = qpack::decode_field_section(part, decoded_headers_);
+            cs.partial_headers.clear();
+            if (rc != qpack::DecodeStatus::Ok) {
+                error = rc == qpack::DecodeStatus::LimitExceeded
+                    ? h3_error::ExcessiveLoad : h3_error::QpackDecompressionFailed;
+                break;
+            }
+            for (auto& h : decoded_headers_) {
+                if (h.name == ":status") {
+                    int code = 0;
+                    (void)std::from_chars(h.value.data(), h.value.data() + h.value.size(), code);
+                    cs.view.status = code;
+                } else {
+                    cs.view.headers.push_back(std::move(h));
+                }
+            }
+            cs.view.headers_received = true;
         }
-        compact_rx_buf(cs.rx_buf, cs.rx_off);
-        if (fin || ev.fin) {
-            if (cs.frame_phase == 0 && cs.rx_off == cs.rx_buf.size() && cs.view.headers_received) {
-                cs.view.complete = true;
-            } else {
-                cs.view.reset = true;
-                cs.view.reset_error_code = h3_error::FrameError;
+        if (!error && fin && (cs.frame_remaining || off != input.size() || !cs.view.headers_received))
+            error = h3_error::FrameError;
+        if (error) {
+            cs.view.reset = true;
+            cs.view.reset_error_code = error;
+            if (error == h3_error::QpackDecompressionFailed) {
+                quic_.close(true, error, "QPACK decompression failed");
+                return;
             }
+            quic_.stop_sending(ev.stream_id, error);
+        } else if (!quic_.consume_stream(ev.stream_id, off)) {
+            cs.view.reset = true;
+            cs.view.reset_error_code = h3_error::InternalError;
+        } else if (fin) {
+            cs.view.complete = true;
         }
     }
 }

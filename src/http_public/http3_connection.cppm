@@ -335,9 +335,7 @@ public:
 private:
     struct ClientStream {
         ResponseView view;
-        std::vector<std::uint8_t> rx_buf;
-        std::size_t rx_off = 0;
-        std::uint8_t frame_phase = 0; // 0=Header, 1=Payload, 2=Skip
+        std::vector<std::uint8_t> partial_headers;
         std::uint64_t frame_type = 0;
         std::uint64_t frame_remaining = 0;
     };
@@ -357,6 +355,7 @@ private:
     std::optional<std::uint64_t> peer_goaway_id_;
     std::unordered_map<std::uint64_t, PeerUni> peer_uni_;
     std::unordered_map<std::uint64_t, ClientStream> streams_;
+    std::vector<qpack::Header> decoded_headers_;
     std::vector<quic::QuicStreamEvent> events_scratch_;
 
     void ensure_local_uni_streams();

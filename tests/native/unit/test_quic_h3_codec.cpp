@@ -1635,6 +1635,66 @@ void test_http3_recovered_response() {
             "Releasing a reset response preserves other views");
     require(cli.release_response(sid) && !cli.response(sid) && !cli.release_response(sid),
             "Release a completed response exactly once");
+
+    // Fragment a multi-byte frame prefix and a field section. A partial
+    // field section returns its transport credit before the frame completes.
+    const auto pieces = cli.send_request("GET", "localhost", "/pieces").value();
+    pump(8);
+    std::vector<std::uint8_t> split, fields;
+    qpack::ResponseEncoder split_enc(fields);
+    const std::string field(180, 'x');
+    require(split_enc.begin(200) && split_enc.append("x-test", field) && fields.size() > 64,
+            "Encode a multi-byte QPACK field section length");
+    append_varint(split, frame_type::Headers);
+    append_varint(split, fields.size());
+    const auto prefix = split.size();
+    split.insert(split.end(), fields.begin(), fields.end());
+    append_varint(split, 0x7e);
+    append_varint(split, 3);
+    split.insert(split.end(), {7, 8, 9});
+    append_varint(split, frame_type::Data);
+    append_varint(split, 2);
+    split.insert(split.end(), {'o', 'k'});
+    std::size_t sent_up_to = 0;
+    const auto fragment = [&](std::size_t end) {
+        auto bytes = std::span(split).subspan(sent_up_to, end - sent_up_to);
+        require(srv.write_stream(pieces, bytes, end == split.size()) == bytes.size(), "Queue response fragment");
+        sent_up_to = end;
+        pump(6);
+    };
+    fragment(prefix - 1);
+    require(cli.quic().stream_readable_bytes(pieces) == prefix - 1 && !cli.response(pieces)->headers_received,
+            "Keep the partial frame prefix in QUIC");
+    fragment(prefix + fields.size() / 2);
+    require(cli.quic().stream_readable_bytes(pieces) == 0 && !cli.response(pieces)->headers_received,
+            "Consume a split field section without publishing headers");
+    fragment(prefix + fields.size() + 1);
+    fragment(split.size() - 1);
+    require(cli.response(pieces)->body == std::vector<std::uint8_t>{'o'} && !cli.response(pieces)->complete,
+            "Consume extension bytes separately from partial DATA");
+    fragment(split.size());
+    const auto* complete = cli.response(pieces);
+    require(complete && complete->complete && complete->status == 200 && complete->headers.size() == 1 &&
+            complete->headers[0].value == field && std::ranges::equal(complete->body, as_bytes("ok")) &&
+            cli.quic().stream_readable_bytes(pieces) == 0 && cli.release_response(pieces),
+            "Decode split response headers and deliver DATA once");
+
+    const auto invalid = [&](std::span<const std::uint8_t> bytes, std::uint64_t error) {
+        const auto id = cli.send_request("GET", "localhost", "/invalid").value();
+        pump(8);
+        require(srv.write_stream(id, bytes, true) == bytes.size(), "Queue invalid response");
+        pump(4);
+        const auto* rejected = cli.response(id);
+        require(rejected && !rejected->complete && rejected->reset && rejected->reset_error_code == error &&
+                cli.release_response(id), "Reject an invalid response without publishing a complete view");
+    };
+    invalid(std::array<std::uint8_t, 1>{0x7f}, h3_error::FrameError);
+    std::vector<std::uint8_t> oversized;
+    append_varint(oversized, frame_type::Headers);
+    append_varint(oversized, qpack::MaxBlockBytes + 1);
+    invalid(oversized, h3_error::ExcessiveLoad);
+    invalid(std::array<std::uint8_t, 4>{1, 2, 1, 0}, h3_error::QpackDecompressionFailed);
+    require(!cli.is_established(), "Invalid QPACK requires a connection error");
 }
 
 void test_http3_fragmented_upload() {
