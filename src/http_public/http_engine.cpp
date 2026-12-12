@@ -3279,6 +3279,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return send_wire(cs, {tls_scratch.get(), size}, now_ns, more);
             };
 
+            // Return the wire byte count, zero on EOF or would-block, and -1 on failure.
             auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns, TlsHttpInput* head = nullptr) -> int {
                 if (!cs.tls) return 0;
                 const bool was_complete = cs.tls->is_complete();
@@ -3292,7 +3293,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (n == 0) {
                     if (wb) return 0;
                     cs.tls_peer_eof = true;
-                    return cs.tls->is_complete() ? 1 : -1;
+                    return cs.tls->is_complete() ? 0 : -1;
                 }
                 conns.touch_activity(cs, now_ns);
                 if (cs.pending_body_size > cs.in_buf.capacity()) {
@@ -3323,7 +3324,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             track_tls_prefix(cs, now_ns);
                     }
                 }
-                return 1;
+                return static_cast<int>(n);
             };
 
             auto pump_tls_rx_h2 = [&](ConnState& cs, std::int64_t now_ns) -> int {
@@ -4947,7 +4948,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                                 continue;
                             }
-                            if (pump_tls_rx(cs, now_ns) < 0) {
+                            auto received = pump_tls_rx(cs, now_ns);
+                            // Retry once after a full burst, only while waiting for
+                            // the same body. Yield on a short read or control output.
+                            if (received == static_cast<int>(TcpTls::kBurstWireBytes) &&
+                                cs.pending_body_size > cs.in_buf.size() && !cs.tls_peer_eof && !cs.wire_pending()) {
+                                received = pump_tls_rx(cs, now_ns);
+                            }
+                            if (received < 0) {
                                 close_conn(cfd);
                                 continue;
                             }
@@ -5026,14 +5034,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
 
                         if (cs.pending_body_size > buffered + rbuf.size()) {
-                            // Large HTTP/1.1 body in flight: read directly into cs.in_buf in adaptive
-                            // 64 KiB chunks (up to 256 KiB per event turn) to skip rbuf copies and cut syscalls.
+                            // Preserve the per-turn budget. Smaller reads on
+                            // multi-turn bodies reduce pauses between bursts.
+                            constexpr std::size_t turn = 256 * 1024;
+                            const std::size_t chunk = cs.pending_body_size > turn ? 32768 : 65536;
+                            const unsigned chunks = cs.pending_body_size > turn ? 8 : 4;
                             bool closed_peer = false;
-                            for (unsigned chunk_iter = 0; chunk_iter < 4; ++chunk_iter) {
+                            for (unsigned chunk_iter = 0; chunk_iter < chunks; ++chunk_iter) {
                                 const std::size_t cur_buffered = cs.in_buf.size() - cs.in_consumed;
                                 if (cs.pending_body_size <= cur_buffered) break;
                                 const std::size_t rem = cs.pending_body_size - cur_buffered;
-                                const std::size_t want = std::min<std::size_t>(rem, 65536);
+                                const auto want = std::min(rem, chunk);
                                 reserve_http_input(cs, cur_buffered, want, &upload_slot);
                                 bool wb = false;
                                 const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
@@ -5041,7 +5052,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     if (!wb) closed_peer = true;
                                     break;
                                 }
-                                conns.touch_activity(cs, now_ns);
+                                if (chunk_iter == 0) conns.touch_activity(cs, now_ns);
                                 if (static_cast<std::size_t>(nr) < want) break;
                             }
                             if (closed_peer) {

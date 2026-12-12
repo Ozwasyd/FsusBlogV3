@@ -519,7 +519,10 @@ void test_http1_fragmented_body_pipeline() {
         }
         require(result.ends_with("\r\n\r\nnext"), "The next request survives a fragmented TLS upload");
     };
-    for (const auto n : {16383, 16384, 16385, 65535, 65536, 65537, 2 * 1024 * 1024})
+    // Both sides of the reactor turn budget, then a second large
+    // request on a fresh connection to exercise the warmed spare.
+    for (const auto n : {16383, 16384, 16385, 65535, 65536, 65537, 262143, 262144, 262145,
+                         2 * 1024 * 1024, 2 * 1024 * 1024})
         exchange(n, "Origin: https://localhost\r\n", "HTTP/1.1 200 ");
     exchange(65537, "Early-Data: 1\r\n", "HTTP/1.1 425 ");
     exchange(65537, "Origin: https://other.example\r\n", "HTTP/1.1 403 ");

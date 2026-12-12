@@ -333,7 +333,7 @@ void OwnedBody::grow_input(std::string& input, std::size_t need, std::size_t tar
 bool Http1UploadSlot::try_take(int fd, std::string& input, std::size_t limit) {
     // Never reserve on the strength of a Content-Length. This path moves
     // only a wiped allocation of the same size, after receiving body bytes.
-    if (fd_ >= 0 || fd < 0 || input.size() < 64 * 1024 || input.size() >= limit ||
+    if (fd_ >= 0 || fd < 0 || input.size() < 256 * 1024 || input.size() >= limit ||
         limit > 2 * 1024 * 1024) return false;
     auto* spare = std::get_if<std::string>(&spare_upload);
     if (!spare || spare->capacity() < limit || spare->capacity() > limit + 63) return false;
