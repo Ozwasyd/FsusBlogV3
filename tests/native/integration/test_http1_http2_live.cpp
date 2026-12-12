@@ -540,7 +540,16 @@ void test_http1_tls_input_lifetime() {
     for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i * 19 + i / 313);
     std::binary_semaphore entered(0), resume(0);
     http::Router router;
+    constexpr auto record = tls::Tls13TcpServer::kMaxRecordPlaintext;
+    constexpr std::string_view wide_start = "GET /mark/wide HTTP/1.1\r\nHost: localhost\r\nX-Wide: ";
+    constexpr auto fill = record - wide_start.size() - 4;
     router.add(http::Method::Get, "/mark/{id}", [](const http::Request& req) {
+        if (req.path == "/mark/wide") {
+            const auto field = req.header("X-Wide").value_or("");
+            if (field.size() != fill || field.find_first_not_of(field.front()) != field.npos)
+                return http::Response::text("corrupt header", 500);
+            return http::Response::text(std::string(1, field.front()));
+        }
         if (req.path == "/mark/clean" && (req.headers.size() != 1 || req.header("Cookie") ||
             req.header("Authorization") || req.header("Content-Length") || !req.body.empty())) {
             return http::Response::text("stale request", 500);
@@ -605,6 +614,18 @@ void test_http1_tls_input_lifetime() {
                            "Cookie: session=test\r\nAuthorization: Bearer loopback-test-value\r\n"
                            "Content-Length: {}\r\n\r\n", id, size);
     };
+
+    // Finish one maximum-size record and supply the next in the same write.
+    // A reply on the preceding record proves the first read has taken place.
+    const auto wide = [&](char c) { return std::string(wide_start) + std::string(fill, c) + "\r\n\r\n"; };
+    auto finish_wide = client.begin_record(as_bytes(wide('L') + wide('R')),
+        record + tls::Tls13TcpServer::kRecordOverhead - 1,
+        as_bytes("GET /mark/before HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    expect(client, "/mark/before");
+    probe();
+    finish_wide();
+    expect(client, "L");
+    expect(client, "R");
 
     // One authenticated record spans inline dispatch, worker handoff and a pending request.
     client.send(as_bytes("GET /mark/first HTTP/1.1\r\nHost: localhost\r\n\r\n" +

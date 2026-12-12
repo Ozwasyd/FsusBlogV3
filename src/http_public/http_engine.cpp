@@ -3143,11 +3143,22 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 req_free_pool.push_back(std::move(ptr));
             };
 
-            // Feed and seal are synchronous, so RX and TX can share one reactor-local buffer.
-            // No pointer into this scratch survives a call or crosses a connection boundary.
+            // Synchronous RX and TX reuse the same wire storage. Keep the first
+            // HTTP/1 plaintext separate so an inline response cannot overwrite
+            // its pipelined suffix. A read can also finish one previous record.
             using TcpTls = tls::Tls13TcpServer;
+            constexpr auto record_wire = TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
+            constexpr auto head_capacity = 2 * record_wire;
             auto tls_scratch = impl_->cfg.enable_tcp_tls
-                ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes) : nullptr;
+                ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes + head_capacity) : nullptr;
+            struct TlsHttpInput {
+                std::uint8_t* data;
+                std::size_t used = 0;
+                ~TlsHttpInput() { if (used) sec::secure_zero(data, used); }
+                [[nodiscard]] std::string_view view() const noexcept {
+                    return {reinterpret_cast<const char*>(data), used};
+                }
+            };
             std::vector<int> evict_fds;
             std::vector<int> graceful_h2_fds;
             evict_fds.reserve(32);
@@ -3268,14 +3279,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return send_wire(cs, {tls_scratch.get(), size}, now_ns, more);
             };
 
-            auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns) -> int {
+            auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns, TlsHttpInput* head = nullptr) -> int {
                 if (!cs.tls) return 0;
                 const bool was_complete = cs.tls->is_complete();
                 // Control responses must also stay bounded if a peer stops reading.
                 if (was_complete && cs.wire_tx.size() - cs.wire_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 bool wb = false;
                 const auto limit = cs.pending_body_size > TcpTls::kMaxRecordPlaintext
-                    ? TcpTls::kBurstWireBytes : TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
+                    ? TcpTls::kBurstWireBytes : record_wire;
                 const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), limit}, wb);
                 if (n < 0) return wb ? 0 : -1;
                 if (n == 0) {
@@ -3288,8 +3299,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     reserve_http_input(cs, cs.in_buf.size(), TcpTls::kBurstPlaintext, &upload_slot);
                 }
                 const bool tx_idle = !cs.wire_pending();
-                if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
-                                            cs.in_buf, cs.wire_tx)) {
+                const auto wire = std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n));
+                const bool accepted = head
+                    ? cs.tls->feed_encrypted_into(wire, head->data, head->used, head_capacity, cs.in_buf, cs.wire_tx)
+                    : cs.tls->feed_encrypted(wire, cs.in_buf, cs.wire_tx);
+                if (!accepted) {
                     (void)flush_wire_tx(cs, now_ns);
                     return -1;
                 }
@@ -4922,6 +4936,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                     if (cs.tls && !cs.has_active_resp && !cs.in_flight_async) {
                         if (ev_readable) {
+                            if (cs.protocol == ConnProtocol::Http1 && cs.tls->is_complete() &&
+                                !cs.pending_request && !cs.pending_body_size && cs.in_buf.empty()) {
+                                TlsHttpInput head{tls_scratch.get() + TcpTls::kBurstWireBytes};
+                                // Even a control-only read must update the fixed
+                                // deadline for a partial following record.
+                                if (pump_tls_rx(cs, now_ns, &head) < 0 || !cs.in_buf.empty() ||
+                                    (cs.tls_peer_eof && !head.used) || !process_http_requests(cs, now_ns, head.view())) {
+                                    close_conn(cfd);
+                                }
+                                continue;
+                            }
                             if (pump_tls_rx(cs, now_ns) < 0) {
                                 close_conn(cfd);
                                 continue;
