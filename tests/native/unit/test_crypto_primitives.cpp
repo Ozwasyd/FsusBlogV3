@@ -91,6 +91,31 @@ void test_low_level_primitives_and_crypto() {
     st_sha.update(std::span<const std::uint8_t>(big.data() + 4233, big.size() - 4233));
     check(st_sha.finalize() == crypto::Sha256::hash(big), "SHA-256 hardware streaming parity");
 
+    // FIPS 180-4 vectors at the SHA-384/512 two-block padding boundary.
+    constexpr std::string_view sha_long =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+        "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    static_assert(sha_long.size() == 112);
+    check(to_lower_hex(crypto::Sha384::hash(as_bytes(sha_long))) ==
+              "09330c33f71147e83d192fc782cd1b4753111b173b3b05d2"
+              "2fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039", "SHA-384 NIST vector");
+    check(to_lower_hex(crypto::Sha512::hash(as_bytes(sha_long))) ==
+              "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+              "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909", "SHA-512 NIST vector");
+    const auto check_repeated_blocks = []<class Hash>(std::string_view expected) {
+        // NIST's million-'a' vector exercises multiple blocks per update and buffered tails.
+        const std::string chunk(1000, 'a');
+        Hash hash;
+        for (int i = 0; i < 1000; ++i) hash.update(chunk);
+        check(to_lower_hex(hash.finalize()) == expected, "SHA million-'a' NIST vector");
+    };
+    check_repeated_blocks.operator()<crypto::Sha384>(
+        "9d0e1809716474cb086e834e310a4a1ced149e9c00f24852"
+        "7972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985");
+    check_repeated_blocks.operator()<crypto::Sha512>(
+        "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb"
+        "de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b");
+
     const auto check_empty_update = []<class Hash>() {
         Hash state;
         const std::span<const std::uint8_t> empty;

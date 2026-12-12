@@ -277,7 +277,7 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         const __m128i lo_new_ = _mm_add_epi64(_mm256_castsi256_si128(base_), SHA512_SIGMA1_128(w_m2_m1_)); \
         const __m128i hi_new_ = _mm_add_epi64(_mm256_extracti128_si256(base_, 1), SHA512_SIGMA1_128(lo_new_)); \
         (wm16) = _mm256_set_m128i(hi_new_, lo_new_); \
-        _mm256_store_si256(reinterpret_cast<__m256i*>(wk + (idx)), \
+        _mm256_store_si256(reinterpret_cast<__m256i*>(wk + ((idx) & 15)), \
             _mm256_add_epi64((wm16), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + (idx))))); \
     } while (0)
 #define SHA512_RND_AVX2(ra, rb, rc, rd, re, rf, rg, rh, wki) do { \
@@ -294,7 +294,7 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
         8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
 
-    alignas(32) std::uint64_t wk[80];
+    alignas(32) std::uint64_t wk[16];
     for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
         __m256i w0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 0)), bswap64);
         __m256i w1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32)), bswap64);
@@ -306,15 +306,32 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         _mm256_store_si256(reinterpret_cast<__m256i*>(wk + 8),  _mm256_add_epi64(w2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + 8))));
         _mm256_store_si256(reinterpret_cast<__m256i*>(wk + 12), _mm256_add_epi64(w3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + 12))));
 
-        for (std::size_t r = 16; r < 80; r += 16) {
-            SHA512_SCHED4_AVX2(w0, w1, w2, w3, r + 0);
-            SHA512_SCHED4_AVX2(w1, w2, w3, w0, r + 4);
-            SHA512_SCHED4_AVX2(w2, w3, w0, w1, r + 8);
-            SHA512_SCHED4_AVX2(w3, w0, w1, w2, r + 12);
-        }
-
         auto [a, b, c, d, e, f, g, h] = st;
-        for (std::size_t r = 0; r < 80; r += 8) {
+        // The integer rounds and vector schedule are independent. Consume
+        // four words from the ring before writing the next four W + K sums.
+        for (std::size_t r = 0; r < 64; r += 16) {
+            SHA512_RND_AVX2(a, b, c, d, e, f, g, h, wk[0]);
+            SHA512_RND_AVX2(h, a, b, c, d, e, f, g, wk[1]);
+            SHA512_RND_AVX2(g, h, a, b, c, d, e, f, wk[2]);
+            SHA512_RND_AVX2(f, g, h, a, b, c, d, e, wk[3]);
+            SHA512_SCHED4_AVX2(w0, w1, w2, w3, r + 16);
+            SHA512_RND_AVX2(e, f, g, h, a, b, c, d, wk[4]);
+            SHA512_RND_AVX2(d, e, f, g, h, a, b, c, wk[5]);
+            SHA512_RND_AVX2(c, d, e, f, g, h, a, b, wk[6]);
+            SHA512_RND_AVX2(b, c, d, e, f, g, h, a, wk[7]);
+            SHA512_SCHED4_AVX2(w1, w2, w3, w0, r + 20);
+            SHA512_RND_AVX2(a, b, c, d, e, f, g, h, wk[8]);
+            SHA512_RND_AVX2(h, a, b, c, d, e, f, g, wk[9]);
+            SHA512_RND_AVX2(g, h, a, b, c, d, e, f, wk[10]);
+            SHA512_RND_AVX2(f, g, h, a, b, c, d, e, wk[11]);
+            SHA512_SCHED4_AVX2(w2, w3, w0, w1, r + 24);
+            SHA512_RND_AVX2(e, f, g, h, a, b, c, d, wk[12]);
+            SHA512_RND_AVX2(d, e, f, g, h, a, b, c, wk[13]);
+            SHA512_RND_AVX2(c, d, e, f, g, h, a, b, wk[14]);
+            SHA512_RND_AVX2(b, c, d, e, f, g, h, a, wk[15]);
+            SHA512_SCHED4_AVX2(w3, w0, w1, w2, r + 28);
+        }
+        for (std::size_t r = 0; r < 16; r += 8) {
             SHA512_RND_AVX2(a, b, c, d, e, f, g, h, wk[r + 0]);
             SHA512_RND_AVX2(h, a, b, c, d, e, f, g, wk[r + 1]);
             SHA512_RND_AVX2(g, h, a, b, c, d, e, f, wk[r + 2]);
