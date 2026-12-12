@@ -5179,6 +5179,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::optional<std::uint64_t> last_probe_pn;
                 std::int64_t next_probe_ns = 0;
                 bool rx_dirty = false;
+                bool tx_interrupted = false;
                 std::string remote_ip;
                 bool is_loopback = false;
                 ConnGcraLease gcra_lease{};
@@ -5259,27 +5260,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
             sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage.front().size());
 
-            std::vector<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>> tx_storage(kBatch);
-            std::array<sys::UdpTxDatagram, kBatch> tx_batch{};
-            std::size_t tx_queued = 0;
+            static_assert(kBatch == sys::UdpSendBatch::Capacity);
+            std::vector<std::uint8_t> tx_storage(kBatch * quic::MaxUdpDatagramBytes);
+            sys::UdpSendBatch sender(tx_storage);
+            constexpr std::int64_t kTxRetryNs = 1'000'000;
+            std::int64_t tx_retry_until = 0;
+            bool write_watched = false;
 
-            auto flush_tx_batch = [&]() {
-                if (tx_queued == 0) return;
-                bool wb = false;
-#if defined(__linux__)
-                const std::size_t sent_cnt = sys::udp_send_segmented_batch(
-                    impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), tx_queued), wb);
-#else
-                const std::size_t sent_cnt = sys::udp_send_batch(
-                    impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), tx_queued), wb);
-#endif
-                if (sent_cnt > 0) impl_->server_stats.add(ServerStat::H3PacketsOut, sent_cnt);
-                tx_queued = 0;
+            const auto send_pending = [&]() noexcept {
+                const auto sent = sender.send(impl_->udp_fd);
+                if (sent) impl_->server_stats.add(ServerStat::H3PacketsOut, sent);
+            };
+            const auto flush_tx_batch = [&]() noexcept {
+                if (!sender.pending() || sender.blocked()) return;
+                send_pending();
+                if (sender.blocked()) tx_retry_until = monotonic_ns() + kTxRetryNs;
             };
 
             auto sync_responding_membership = [&](H3PeerState& peer) noexcept {
                 const bool need = peer.alive && !peer.conn.is_closed() &&
-                    (peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll());
+                    (peer.tx_interrupted || peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll());
                 if (need) {
                     if (peer.responding_idx == kNoIdx) {
                         peer.responding_idx = responding_peers.size();
@@ -5383,27 +5383,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns, bool immediate_send = false,
                                   bool* receive_again = nullptr) {
+                if (sender.blocked()) {
+                    peer.tx_interrupted = true;
+                    sync_responding_membership(peer);
+                    return;
+                }
+                peer.tx_interrupted = false;
                 const auto read_file = make_file_reader(peer);
                 for (unsigned burst = 0; burst < 4; ++burst) {
-                    bool hit_backpressure = false;
-                    // Zero-memcpy direct QUIC packet protection straight into tx_storage[tx_queued] for sendmmsg!
+                    // Reserve the entire slot before advancing packet numbers or ACK state.
                     const auto alloc_slot = [&]() noexcept -> std::span<std::uint8_t> {
-                        if (tx_queued >= kBatch) flush_tx_batch();
-                        if (tx_queued >= kBatch) {
-                            hit_backpressure = true;
-                            return {};
-                        }
-                        return tx_storage[tx_queued];
+                        if (sender.full()) flush_tx_batch();
+                        const auto slot = sender.acquire();
+                        if (slot.empty()) peer.tx_interrupted = true;
+                        return slot;
                     };
                     const auto commit_slot = [&](std::size_t n) noexcept -> bool {
-                        if (n > 0) {
-                            tx_batch[tx_queued] = sys::UdpTxDatagram{tx_storage[tx_queued].data(), n, peer.peer_ep};
-                            ++tx_queued;
-                        }
-                        return true;
+                        return sender.commit(n, peer.peer_ep);
                     };
                     const std::size_t n = peer.conn.poll_transmit_direct(now_ns, alloc_slot, commit_slot, kBatch, read_file);
-                    if (hit_backpressure || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
+                    if (peer.tx_interrupted || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
                     if (burst == 0 && receive_again && n == kBatch &&
                         !peer.conn.is_closed() && !peer.conn.quic().is_draining() &&
                         peer.conn.has_responding_streams()) {
@@ -5522,15 +5521,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     pending->first_packet.assign(dg.begin(), dg.end());
                     drbg::fill_random(pending->challenge);
                 }
-                if (tx_queued >= kBatch) flush_tx_batch();
-                const auto n = conn.build_path_probe(tx_storage[tx_queued], now_ns,
+                if (sender.full()) flush_tx_batch();
+                const auto slot = sender.acquire();
+                if (slot.empty()) return false;
+                const auto n = conn.build_path_probe(slot, now_ns,
                     packet->non_probing ? &pending->challenge : nullptr,
                     packet->challenge ? &*packet->challenge : nullptr, dg.size());
-                if (n) {
+                if (n && sender.commit(n, from)) {
                     peer.last_probe_pn = packet->number;
                     peer.next_probe_ns = now_ns + 25'000'000LL;
-                    tx_batch[tx_queued] = sys::UdpTxDatagram{tx_storage[tx_queued].data(), n, from};
-                    ++tx_queued;
                     schedule_peer_timer(&peer);
                 }
                 return false;
@@ -5565,6 +5564,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
+
+                // Retry only the unsent encrypted suffix, before processing any
+                // new peer state. One turn and at most 1 ms of retry eligibility.
+                // Further loss is handled by ordinary QUIC recovery.
+                if (sender.blocked()) {
+                    if (now_ns < tx_retry_until) send_pending();
+                    sender.clear();
+                }
 
                 // 1. Drain completed async WorkPool responses & async file chunk reads (wait-free MPSC!)
                 bool did_work = false;
@@ -5601,7 +5608,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
                 bool did_rx = false;
                 bool retried_short_receive = false;
-                for (unsigned batch_round = 0; udp_ready && batch_round < kRxBatchRounds; ++batch_round) {
+                for (unsigned batch_round = 0; udp_ready && !sender.blocked() && batch_round < kRxBatchRounds; ++batch_round) {
                     bool would_block = false;
                     const std::size_t cnt = receiver.receive(impl_->udp_fd, rx_meta, would_block);
                     if (cnt == 0) break;
@@ -5735,7 +5742,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
-                // Pump ONLY peers with actively responding streams or file-window polling (O(active_responding))
+                // Include peers whose ACK or handshake output was interrupted by a full batch.
                 if (!responding_peers.empty()) {
                     for (std::size_t ri = responding_peers.size(); ri-- > 0;) {
                         if (ri >= responding_peers.size()) continue;
@@ -5782,14 +5789,22 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     udp_ready = true; // Check the socket even under continuous worker completions.
                     continue;
                 }
+                if (sender.blocked() != write_watched) {
+                    write_watched = sender.blocked();
+                    h3_ctx->poller.queue_modify(impl_->udp_fd, 1, true, write_watched);
+                }
+                if (write_watched) {
+                    poll_wait_ns = std::clamp<std::int64_t>(tx_retry_until - monotonic_ns(), 0, poll_wait_ns);
+                }
                 // Idle timers and worker wakes need no speculative receive syscall.
                 // The poller consumes wake notifications internally. The UDP
-                // socket is its only registered IO source.
+                // socket is its only registered IO source. A write wake also checks for input.
                 udp_ready = h3_ctx->poller.wait_ns(evs, poll_wait_ns) != 0;
             }
 
             // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush
             const std::int64_t stop_ns = monotonic_ns();
+            sender.clear();
             while (!peers.empty()) {
                 H3PeerState* peer = peers.back().get();
                 peer->conn.goaway();

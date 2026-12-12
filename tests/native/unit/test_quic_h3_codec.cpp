@@ -2416,6 +2416,66 @@ void test_http3_qpack_and_connection() {
     std::cout << "  [PASS] HTTP/3 & QPACK (RFC 9204 Static/Huffman/Security, RFC 9114 SETTINGS/GREASE/Trailers/413/8-Mux/256KB-POST/Sendfile+Revoke/GOAWAY, Wave4 Churn/Replay/RcuPin)\n";
 }
 
+void test_udp_send_batch() {
+    constexpr auto count = sys::UdpSendBatch::Capacity;
+    std::array<std::uint8_t, count * 8> storage{};
+    sys::UdpSendBatch sender(storage);
+    auto peer = sys::udp_endpoint_from_ip("127.0.0.1", 8000).value();
+    check(sender.acquire().size() == 8 && !sender.commit(9, peer) && !sender.pending(),
+          "oversized UDP datagrams cannot advance the batch");
+    for (unsigned i = 0; i < 6; ++i) {
+        auto slot = sender.acquire();
+        require(slot.size() == 8, "UDP packet can use an entire slot");
+        std::fill_n(slot.begin(), i + 1, static_cast<std::uint8_t>(i));
+        ++peer.port;
+        require(sender.commit(i + 1, peer), "UDP packet committed");
+    }
+
+    // First two accepted, one hard failure, then a blocked socket. Neither
+    // the accepted prefix nor the failed packet may be submitted again.
+    unsigned calls = 0;
+    bool valid = true;
+    const auto submit = [&](std::span<const sys::UdpTxDatagram> packets, bool& wb) -> std::size_t {
+        const std::size_t first = 6 - packets.size();
+        for (std::size_t i = first; i < 6; ++i) {
+            const auto& packet = packets[i - first];
+            valid &= packet.size == i + 1 && packet.peer.port == 8001 + i &&
+                packet.data == storage.data() + i * (i + 1) / 2 &&
+                std::all_of(packet.data, packet.data + packet.size, [i](auto b) { return b == i; });
+        }
+        switch (++calls) {
+            case 1: valid &= first == 0; return 2;
+            case 2: valid &= first == 2; return 0;
+            case 3: valid &= first == 3; wb = true; return 0;
+            case 4: valid &= first == 3; wb = true; return 1;
+            default: valid &= first == 4; return packets.size();
+        }
+    };
+    check(sender.drain(submit) == 2 && sender.blocked() && sender.pending() == 3 && calls == 3,
+          "partial sends preserve the first unsubmitted datagram");
+    check(sender.acquire().empty() && !sender.commit(1, peer), "blocked UDP batch cannot be overwritten");
+    check(sender.drain(submit) == 1 && sender.blocked() && sender.pending() == 2 && calls == 4,
+          "would-block can follow an accepted prefix");
+    check(sender.drain(submit) == 2 && valid && calls == 5 && !sender.blocked() && !sender.pending(),
+          "UDP suffix retains original bytes and destination until accepted");
+    check(sender.drain(submit) == 0 && calls == 5, "empty batches do not issue socket calls");
+
+    for (std::size_t i = 0; i < count; ++i) {
+        require(sender.acquire().data() == storage.data() + i * 8 && sender.commit(8, peer),
+                "every full packet fits in the original arena");
+    }
+    check(sender.full() && sender.acquire().empty() && !sender.commit(0, peer), "no overwrite at the batch limit");
+    const auto block = [](auto, bool& wb) { wb = true; return std::size_t{0}; };
+    check(sender.drain(block) == 0 && sender.pending() == count && sender.blocked(), "full blocked batch retained");
+    sender.clear();
+    check(!sender.full() && !sender.blocked() && sender.acquire().data() == storage.data(),
+          "expired batch can be abandoned in constant space");
+    for (std::size_t i = 0; i < count; ++i) require(sender.commit(0, peer), "empty UDP packet committed");
+    unsigned failures = 0;
+    check(sender.drain([&](auto, bool&) { ++failures; return std::size_t{0}; }) == 0 &&
+          failures == count && !sender.pending(), "permanent errors make bounded progress");
+}
+
 void test_phase6_platform_io_and_request_headers() {
     // 1. Request O(1) indexed fast header slots (hit, miss, first-wins, reset_for_reuse, and unindexed fallback)
     http::Request req;
@@ -2485,7 +2545,6 @@ void test_phase6_platform_io_and_request_headers() {
     }
     check(total_rx == kCount, "udp_recv_batch receives full 48-datagram batch (> 32 cap)");
 
-#if defined(__linux__)
     constexpr std::size_t kFullSize = quic::DefaultMaxUdpPayload;
     std::vector<std::array<std::uint8_t, kFullSize>> segmented_payloads(65);
     std::array<sys::UdpTxDatagram, 65> segmented{};
@@ -2514,6 +2573,34 @@ void test_phase6_platform_io_and_request_headers() {
         check(blocked, "UDP receiver has no duplicate or out-of-prefix datagrams");
     };
 
+    std::vector<std::uint8_t> arena(kFullSize * sys::UdpSendBatch::Capacity);
+    sys::UdpSendBatch sender(arena);
+    const auto enqueue = [&](std::span<const sys::UdpTxDatagram> packets) {
+        for (const auto& packet : packets) {
+            const auto slot = sender.acquire();
+            require(slot.size() >= packet.size, "room for original UDP datagram");
+            std::copy_n(packet.data, packet.size, slot.data());
+            require(sender.commit(packet.size, packet.peer), "original UDP datagram committed");
+        }
+    };
+    const std::array<std::size_t, 7> sizes{kFullSize, kFullSize, 257, kFullSize, kFullSize, 19, 0};
+    auto varied = std::span(segmented).first(sizes.size());
+    for (std::size_t i = 0; i < sizes.size(); ++i) varied[i].size = sizes[i];
+    enqueue(varied);
+    check(sender.send(cli_fd) == varied.size() && !sender.pending(), "UDP sends mixed sizes in one arena");
+    check_received(varied);
+    enqueue(varied.last(1));
+    check(sender.send(cli_fd) == 1 && !sender.pending(), "empty UDP datagram accepted");
+    check_received(varied.last(1));
+
+#if defined(__linux__)
+    check(sys::udp_send_segmented_batch(cli_fd, varied, wb) == varied.size() && !wb,
+          "UDP segmentation preserves mixed-size and empty datagrams");
+    check_received(varied);
+    for (auto& packet : varied) packet.size = kFullSize;
+    enqueue(std::span(segmented).first(64));
+    check(sender.send(cli_fd) == 64 && !sender.pending(), "UDP sends more than one full-size GSO group");
+    check_received(std::span(segmented).first(64));
     check(sys::udp_send_segmented_batch(cli_fd, segmented, wb) == 64 && !wb,
           "UDP segmentation respects the 64-datagram batch cap");
     check_received(std::span(segmented).first(64));
@@ -2521,20 +2608,16 @@ void test_phase6_platform_io_and_request_headers() {
           "UDP one-datagram tail uses the ordinary send path");
     check_received(std::span(segmented).last(1));
 
-    const std::array<std::size_t, 7> mixed_lengths{kFullSize, kFullSize, 257, kFullSize, kFullSize, 19, 0};
-    auto mixed = std::span(segmented).first(mixed_lengths.size());
-    for (std::size_t i = 0; i < mixed.size(); ++i) mixed[i].size = mixed_lengths[i];
-    check(sys::udp_send_segmented_batch(cli_fd, mixed, wb) == mixed.size() && !wb,
-          "UDP segmentation preserves mixed-size and empty datagrams");
-    check_received(mixed);
-
     auto partial = std::span(segmented).first(5);
-    for (auto& packet : partial) packet.size = kFullSize;
     partial[2].peer.port = 0;
     partial[3].peer.port = 0;
     check(sys::udp_send_segmented_batch(cli_fd, partial, wb) == 2 && !wb,
           "UDP segmentation reports only the original prefix accepted before a rejected destination");
     check_received(partial.first(2));
+    enqueue(partial);
+    check(sender.send(cli_fd) == 3 && !sender.pending(), "UDP isolates destinations rejected by the kernel");
+    const std::array accepted{partial[0], partial[1], partial[4]};
+    check_received(accepted);
 #endif
 
     // 3. Tracked EventPoller add_or_modify / queue_modify / queue_remove + wake()
@@ -3079,6 +3162,7 @@ const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::t
 const fsus::test::Registrar reg_h3_download{"http3", "recovered_response", fsus::test::Tier::Fast, test_http3_recovered_response};
 const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
+const fsus::test::Registrar reg_udp_send{"http3", "udp_send_batch", fsus::test::Tier::Fast, test_udp_send_batch};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 const fsus::test::Registrar reg_p47_net{"http3", "phase47_huffman_hpack_qpack_and_tls_cert", fsus::test::Tier::Fast, test_phase47_huffman_hpack_qpack_and_tls_cert};
 const fsus::test::Registrar reg_p51_quic{"http3", "phase51_quic_psk_resumption_qpack_and_direct_tx", fsus::test::Tier::Fast, test_phase51_quic_psk_resumption_qpack_and_direct_tx};
